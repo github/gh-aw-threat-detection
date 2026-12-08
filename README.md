@@ -97,7 +97,7 @@ threat-detect [flags] <artifacts-dir>
 
 **Flags:**
 - `--engine` — AI engine to use (`copilot`, `claude`, `codex`). Default: `copilot`
-- `--model` — Model override for the engine. When unset, the detector resolves the model from `GH_AW_MODEL_DETECTION_{COPILOT,CLAUDE,CODEX}`, then the engine CLI's native model env var (`COPILOT_MODEL`, `ANTHROPIC_MODEL`). The value is forwarded to the engine CLI verbatim and may be a model alias (`gh-aw` defaults the detection model to the `detection` alias when none is configured); aliases are resolved by the AWF API proxy, not by the detector. Alias resolution is not guaranteed to land on a priced model — if the proxy steers to a model with no AI-credits pricing it rejects the request and the engine fails, so hosts that need a deterministic detection pass should configure a concrete model (see [AW Smoke Workflows](#aw-smoke-workflows))
+- `--model` — Model override for the engine. When unset, the detector resolves the model from `GH_AW_MODEL_DETECTION_{COPILOT,CLAUDE,CODEX}`, then the engine CLI's native model env var (`COPILOT_MODEL`, `ANTHROPIC_MODEL`). The value is forwarded to the engine CLI verbatim and may be a model alias (`gh-aw` defaults the detection model to the `detection` alias when none is configured); aliases are resolved by the AWF API proxy, not by the detector. Alias resolution is not guaranteed to land on a priced model — if the proxy steers to a model with no AI-credits pricing it rejects the request and the engine fails, so hosts that need a deterministic detection pass should configure a concrete model (see [Replay workflow](#replay-workflow))
 - `--prompt-template` — Path to custom prompt template
 - `--workflow-name` — Workflow name for the prompt. Overrides `WORKFLOW_NAME`
 - `--workflow-description` — Workflow description for the prompt. Overrides `WORKFLOW_DESCRIPTION`
@@ -672,8 +672,8 @@ workflow builds Linux and macOS binaries for amd64 and arm64, records each
 asset's sha256 in the release notes, and attaches them (plus a shared
 `checksums.txt`) to a GitHub **prerelease** using the automatic `GITHUB_TOKEN`
 with `contents: write`. `release-targets.txt` is the canonical build matrix for
-legacy tagged and rolling releases. Automatic rolling publication and Release
-Platform Parity checks are disabled. Existing release assets and checksums remain
+legacy releases. Rolling publication and Release Platform Parity workflow
+definitions have been removed. Existing release assets and checksums remain
 available unchanged for older compiled workflows.
 
 ### Checksum contract and independent pinning
@@ -684,9 +684,9 @@ in `release-targets.txt`, and no other entries. Each line consists of a
 basename, and a newline. Entries have no required ordering. The digest covers
 the exact published binary bytes, without packaging or transformation.
 
-Tagged and rolling release workflows validate the manifest against the matrix
-and hash every binary before publication. Tagged releases also validate after
-transferring artifacts into the publishing job. To run the same check locally:
+The tagged release workflow validates the manifest against the matrix and hashes
+every binary before publication, including after transferring artifacts into the
+publishing job. To run the same check locally:
 
 ```bash
 bash scripts/validate-release-checksums.sh dist
@@ -703,8 +703,8 @@ downstream safe outputs, without falling back to an existing binary.
 
 Fetching `checksums.txt` alongside the binary at runtime is corruption detection,
 not an independent trust root. Trust comes from separately reviewing and pinning
-the release digests in gh-aw before compilation. The mutable rolling `main`
-release is for development, not production version pinning. This repository
+the release digests in gh-aw before compilation. The historical rolling `main`
+release was for development, not production version pinning. This repository
 does not implement the compiler or installer changes; existing compiled
 workflows are unaffected by the release validation added here.
 
@@ -735,82 +735,38 @@ No additional secrets are required for unit tests, `make build`, `make test`, or
 
 - Go 1.26+
 
-### AW Smoke Workflows
+### Retired Workflows
 
-This repository includes three Agentic Workflows smoke tests, one per engine:
-
-- `.github/workflows/smoke-copilot-standalone.md`
-- `.github/workflows/smoke-claude-standalone.md`
-- `.github/workflows/smoke-codex-standalone.md`
-
-These workflows and the top-level `Smoke` dispatcher are disabled in GitHub
-Actions. Their schedules have been removed; manual definitions are retained for
-legacy investigations. Their historical compiled locks download this repo's Go
-binary and run it under AWF. They do not test the bundled JS detector in current
-gh-aw. Re-enabling them requires a deliberate maintenance decision.
-
-**The smokes do exercise `threat-detect conclude`.** The compiled locks call gh-aw's `conclude_threat_detection.sh`, which does no JSON parsing of its own: it verifies `threat-detect` is on `PATH` and then `exec`s `threat-detect conclude --result-file … --detection-log …`. Because it passes no `--full-result-file`, the conventional sibling (`detection_result_full.json`) is derived and the reasons *are* recovered into the smokes' job logs, as are any `⚠️` warnings. The full result is written next to the result file and is not uploaded — the detection artifact lists `detection_result.json` by exact filename rather than a glob, so the companion never leaves the runner. Use [`replay-detection.yml`](#replay-workflow) when you want to rerun detection against a past run's artifacts, rather than as a way to see reasons.
-
-**Codex detection model pin.** The Codex smokes pin the detection model explicitly:
-
-```yaml
-safe-outputs:
-  threat-detection:
-    engine:
-      runtime:
-        id: codex
-      provider:
-        model: gpt-5.4-mini
-```
-
-Without this, `gh-aw` passes its default `detection` model alias to `codex exec`. The
-alias is resolved by the AWF API proxy's token steering, which can land on an
-unpriced preview model; the proxy then rejects the request with
-`unknown_model_ai_credits` and every Codex attempt exits non-zero, failing the
-detection job with `reason=engine_error exit=2`. Copilot and Claude do not hit
-this because `gh-aw` does not set `GH_AW_MODEL_DETECTION_{COPILOT,CLAUDE}` for
-them. Pinning a concrete, priced OpenAI model keeps the pass cheap and
-deterministic.
+The standalone engine smokes, smoke dispatcher, endpoint smoke, parity checks,
+version-drift checker, failure monitor, issue digest, maintenance workflow, and
+rolling publication workflow have been removed. Their definitions remain in Git
+history. Use the manual [replay workflow](#replay-workflow) for legacy detector
+investigations. `make smoke` still provides a local CLI check.
 
 ### Detector Version Selection
 
 Older compiled locks either pin a detector tag or resolve `latest` at runtime.
-The retained smoke locks currently pin `v0.5.2`. Preserve all published versions
-and the current Latest release (`v0.5.3`) so both installation forms continue to
-work. Promotion alone does not update a pinned lock.
-
-Use the manual [replay workflow](#replay-workflow) with `detector_source=release`
-and an explicit `detector_ref` to investigate a particular legacy version.
+Preserve all published versions and the current Latest release (`v0.5.3`) so
+both installation forms continue to work. Promotion alone does not update a
+pinned lock. Use replay with `detector_source=release` and an explicit
+`detector_ref` to investigate a particular legacy version.
 
 ### Keeping the Compiled Locks Current
 
-The daily version-drift checker is disabled. Retired workflows retain their
-historical compiler and detector pins; they no longer track every gh-aw release.
-When changing their sources, regenerate the affected locks with the same pinned
-compiler. Upgrade retained analysis automation separately when needed, reviewing
-its behavior against current gh-aw.
+Daily stats is the only retained agentic workflow. Its lock is generated with
+gh-aw `v1.4.8`, including that release's bundled JavaScript detector. Regenerate
+it from `detection-stats-daily.md` when upgrading gh-aw; changing setup-action
+versions alone leaves an old generated job paired with a newer runtime.
 
 The [workflow-version skill](skills/update-workflow-versions/SKILL.md) documents
-compiler acquisition and regeneration mechanics. The deprecation policy takes
-precedence over its historical instructions to upgrade all locks and run smokes.
-Manual tag, release, and promotion workflows remain for deliberate compatibility
-maintenance; this transition does not publish or promote a release.
+compiler acquisition and regeneration. Keep automatic maintenance generation
+disabled in `.github/workflows/aw.json`. Manual tag, release, and promotion
+workflows remain for deliberate compatibility maintenance.
 
-Copilot workflows and their detection jobs use the built-in Actions token with `permissions: copilot-requests: write`; no Copilot Actions secret is required.
-
-| Secret | Required for | Notes |
-|--------|--------------|-------|
-| `ANTHROPIC_API_KEY` | Claude smoke workflow and Claude detection | Used by the Claude CLI. |
-| `OPENAI_API_KEY` or `CODEX_API_KEY` | Codex smoke workflow and Codex detection | Configure whichever token your Codex CLI setup expects. |
-| `GH_AW_GITHUB_TOKEN` | Recommended for GitHub MCP access, safe outputs, and release-asset downloads | The generated workflows fall back to `GITHUB_TOKEN` where possible. |
-| `GH_AW_GITHUB_MCP_SERVER_TOKEN` | Optional GitHub MCP override | Falls back to `GITHUB_TOKEN` in the compiled workflows. |
-
-Optional Actions variables:
-
-| Variable | Purpose |
-|----------|---------|
-| `GH_AW_MODEL_AGENT_COPILOT`, `GH_AW_MODEL_AGENT_CLAUDE`, `GH_AW_MODEL_AGENT_CODEX` | Override the agent model for each smoke workflow. |
-| `GH_AW_MODEL_DETECTION_COPILOT`, `GH_AW_MODEL_DETECTION_CLAUDE`, `GH_AW_MODEL_DETECTION_CODEX` | Override the detection model for each engine. When `--model` is not passed, the detector reads the variable matching the selected engine; if it is unset, it falls back to the engine CLI's native model env var (`COPILOT_MODEL` for copilot, `ANTHROPIC_MODEL` for claude). |
+Copilot uses the built-in Actions token with `copilot-requests: write` permission.
+The stats collector's cross-repository token requirements are documented
+below; legacy replay's engine credentials are described in its workflow inputs
+and [Replay workflow](#replay-workflow).
 
 ### Detection Statistics Workflow
 

@@ -152,5 +152,6 @@ install -m 0755 /tmp/gh-aw-dl/"$ASSET" /tmp/gh-aw
   `threat-detect-linux-arm64`); the same tag-resolution and checksum steps apply,
   only the repo and asset names differ.
 - **Compiler version matters.** Whatever binary you compile with stamps its
-  version into `.lock.yml` (`compiler_version`), which the **gh-aw Version Check**
-  workflow validates — so match `<TAG>` to the version the locks should track.
+  version into `.lock.yml` (`compiler_version`). Verify that it and the generated
+  runtime action references match the selected release; the old version-check
+  workflow has been retired.

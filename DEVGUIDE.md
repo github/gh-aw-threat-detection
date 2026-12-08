@@ -214,19 +214,12 @@ The GitHub "Latest" release pointer only moves
 when a maintainer explicitly promotes. This gives the team time to validate a
 release before it becomes the default for users downloading the latest stable asset.
 
-#### Branch builds: the rolling `main` pre-release
+#### Historical branch builds
 
-In addition to release tags, every push to `main` triggers the
-[publish-main workflow](.github/workflows/publish-main.yml), which builds the
-binary and republishes a single rolling `main` pre-release:
-
-- The `main` pre-release always carries every asset declared in
-  [`release-targets.txt`](release-targets.txt), built from the most recent
-  successful build from `main` and versioned `main-<shortsha>`.
-
-These are **unverified branch builds**. The `main` pre-release is not eligible
-for promotion. The **Latest** stable release pointer is
-unaffected by this workflow and continues to track the most recently promoted release.
+The rolling `main` publication workflow has been removed. Existing rolling and
+tagged release assets remain available unchanged for older compiled workflows;
+new pushes to `main` do not rebuild or replace them. See the
+[deprecation policy](DEPRECATION.md).
 
 ### CI Support
 
