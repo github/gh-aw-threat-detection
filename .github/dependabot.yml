@@ -6,3 +6,7 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    # Upgrade gh-aw runtime actions together with compiler-generated locks.
+    # A tag-only bump leaves the generated job on the previous compiler contract.
+    ignore:
+      - dependency-name: "github/gh-aw-actions"

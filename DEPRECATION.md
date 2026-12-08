@@ -43,17 +43,23 @@ continue to track legacy compatibility and analysis work here.
 | Detection Stats Daily | Retain as the analysis entry point; migrate collection to current gh-aw detection before treating it as a current reliability report. |
 | CI and License Compliance Check | Retain validation for changes to the analysis tools and legacy source. |
 | Replay Threat Detection | Retain manual reproduction against the legacy Go detector. This does not replay the bundled JS implementation. |
-| Smoke, all three standalone smokes, AOAI Endpoint Smoke Test | Disable in GitHub Actions; retain manual definitions as historical diagnostics. |
-| gh-aw Parity Monitor and Release Platform Parity | Disable; the Go implementation no longer tracks upstream detector parity. |
-| gh-aw Version Check | Disable; historical locks should not trigger perpetual upgrade issues. |
-| Detection Failure Monitor and gh-aw Threat-Detection Issue Digest | Disable scheduled reporting tied to maintaining the standalone detector. |
-| Agentic Maintenance | Disable the recurring cleanup workflow and automatic generation. Retain its manual operations. |
-| Publish Main Binary | Disable and remove the push trigger; preserve existing assets. |
+| Smoke, all three standalone smokes, AOAI Endpoint Smoke Test | Removed; historical definitions are in Git history. |
+| gh-aw Parity Monitor and Release Platform Parity | Removed; the Go implementation no longer tracks upstream detector parity. |
+| gh-aw Version Check | Removed; upgrade the retained stats workflow deliberately through recompilation. |
+| Detection Failure Monitor and gh-aw Threat-Detection Issue Digest | Removed; these reported on maintaining the standalone detector. |
+| Agentic Maintenance | Removed; keep automatic generation disabled in `aw.json`. |
+| Publish Main Binary | Removed; preserve existing assets. |
 | Create Release Tag, Release, Promote Release | Retain for deliberate legacy maintenance; no deprecation release is needed. |
 
-Retired workflow definitions are manual-only. They are also disabled through the
-GitHub Actions API so the old schedules stop before these source changes merge.
-Re-enabling one is an explicit maintenance action, not routine version upkeep.
+The 12 retired workflows were first disabled through the GitHub Actions API;
+their definitions and corresponding agentic sources/locks have now been removed.
+Historical definitions remain available in Git history. Removing workflow files
+does not delete existing release assets.
+
+Daily stats is the only remaining agentic lock and is recompiled with gh-aw
+`v1.4.8`. Its own execution now uses gh-aw's bundled JS detection. This runtime
+upgrade does not migrate the collector's external-only reporting population;
+the limitation below still applies.
 
 ## Useful ongoing work
 

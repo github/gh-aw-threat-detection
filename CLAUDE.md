@@ -13,8 +13,8 @@ legacy reproduction; route current detector development upstream. See
 [`DEPRECATION.md`](DEPRECATION.md) for workflow policy and issue triage.
 
 The smoke, parity, version-drift, failure-monitor, issue-digest, maintenance, and
-rolling-publication workflows are retired from automatic operation. Do not
-restore their schedules or upgrade their historical locks as routine upkeep.
+rolling-publication workflow definitions have been removed. Do not restore them
+as routine upkeep; their history remains in Git.
 Daily statistics, CI, and manual replay remain useful for analysis.
 
 `gh-aw-threat-detection` is the **threat detection component** for [GitHub Agentic Workflows (`gh-aw`)](https://github.com/github/gh-aw). It is a **Go CLI** (`threat-detect`) that analyzes artifacts produced by AI agents — prompts, agent output, git patches, comment memory — and decides whether to allow or block the downstream `safe-outputs` job.
@@ -54,7 +54,7 @@ pkg/engine/               AI engine abstraction
 specs/                    Normative spec (threat-detection-spec.md)
 skills/                   Repo-relevant agent skills (console-rendering, error-messages)
 scratchpad/               Retained design references inherited from gh-aw
-.github/workflows/        CI, release, promote, replay-detection, detection-stats-daily, smoke-{copilot,claude,codex}-standalone
+.github/workflows/        CI, release, promote, replay-detection, detection-stats-daily
 .devcontainer/            Codespaces / devcontainer setup (Go, gh, Copilot CLI, optional Vertex)
 scripts/                  Repo helper scripts (+ scripts/test/ shell tests, `make test-scripts`)
 Makefile                  All build/test/lint/release targets
@@ -150,25 +150,22 @@ Three workflows orchestrate releases:
 2. `.github/workflows/release.yml` — triggered by tag push; gated by `release-publish` environment; builds + publishes Linux and macOS binaries for amd64 and arm64 as GitHub Release assets in a **prerelease**, recording each asset sha256 in the release notes.
 3. `.github/workflows/promote-release.yml` — manual; gated by `release-promote`; re-downloads the asset, verifies its sha256 against the recorded value, and marks the GitHub release **Latest** (stable).
 
-`release-targets.txt` is the canonical platform/asset matrix consumed by both
-tagged and rolling release workflows. The retired, manual-only Release Platform Parity workflow
-can compare it against the supported asset names in `gh-aw`'s installer.
+`release-targets.txt` is the canonical platform/asset matrix consumed by the
+tagged release workflow. Rolling publication and parity workflow definitions
+have been removed; existing release assets remain available unchanged.
 
 The `latest` (non-prerelease) GitHub release and "Latest" badge **only move on explicit promotion** — never automatically.
 
-## Smoke Workflows
+## Retained Workflow Compilation
 
-This repo retains disabled, manual-only AW smoke definitions for all three engines:
-
-- `.github/workflows/smoke-{copilot,claude,codex}-standalone.{md,lock.yml}` — gh-aw natively downloads this repo's released `threat-detect` binary (the external detector path is the compile-time default; no `features` opt-in needed), runs it under AWF, and concludes from the structured `detection_result.json`. The `.lock.yml` files are compiled by `gh aw compile`. The locks call gh-aw's `conclude_threat_detection.sh`, which parses no JSON itself — it checks `threat-detect` is on `PATH` and then `exec`s `threat-detect conclude`. It passes no `--full-result-file`, so the conventional sibling is derived and the smokes' job logs **do** show reasons and `⚠️` warnings.
-
-The detector version **is** pinned in the locks: gh-aw's `buildInstallThreatDetectStep` emits `constants.DefaultThreatDetectVersion` (a hardcoded tag) as the argument to `install_threat_detect_binary.sh`. There is no compile-time override. The pin only moves when the upstream constant is bumped (typically after a detector promotion) and this repo's locks are recompiled against that gh-aw tag — promoting a detector release is not by itself enough. Unpromoted prereleases are never picked up automatically; test those via `replay-detection.yml` with `detector_source=release` and `detector_ref=<prerelease tag>`, or, when you specifically need the fresh-AWF smoke path, via the targeted post-compile `sed` documented in [`skills/update-workflow-versions/SKILL.md`](skills/update-workflow-versions/SKILL.md).
-
-Recompile with `gh aw compile` after editing any smoke `.md` source. If you build the compiler from source instead of installing the released extension, pass **both** `-X main.version=<TAG>` and `-X main.isRelease=true` — omitting the latter makes gh-aw emit `dev` as the compiler/runtime version. See the [`update-workflow-versions`](skills/update-workflow-versions/SKILL.md) skill.
-
-The top-level `smoke.yml` workflow can be dispatched to start all three standalone smokes at once.
-
-Required Actions secrets/variables for smokes are documented in [README.md → Development → AW Smoke Workflows](README.md#aw-smoke-workflows).
+Daily stats is the only retained agentic workflow source and lock. It is compiled
+with gh-aw `v1.4.8`, which uses bundled JavaScript detection. Recompile its `.md`
+source when changing it or upgrading the gh-aw runtime; do not update setup-action
+references independently of the generated job. See
+[`skills/update-workflow-versions/SKILL.md`](skills/update-workflow-versions/SKILL.md).
+Keep `maintenance: false` in `.github/workflows/aw.json` so recompilation does not
+restore retired cleanup automation. The standalone smokes and other retired
+workflow definitions remain available in Git history.
 
 ## Replay Workflow
 
@@ -234,7 +231,7 @@ For workflow-artifact triage there is a generic gh-aw helper (`scripts/download-
 
 # Agentic Workflow Firewall (AWF)
 
-> This section is reference material. AWF is a **separate project** ([`github/gh-aw-firewall`](https://github.com/github/gh-aw-firewall)) — it is **not** built or developed in this repo. It is documented here because the threat detection job runs **inside AWF** in `gh-aw`-compiled workflows, and the `*-standalone.lock.yml` smoke variants exercise that path. When debugging detection-job network behavior, reach for these facts.
+> This section is reference material. AWF is a **separate project** ([`github/gh-aw-firewall`](https://github.com/github/gh-aw-firewall)) — it is **not** built or developed in this repo. It is documented here because the threat detection job runs **inside AWF** in `gh-aw`-compiled workflows, and the former standalone smoke variants exercised that path. When debugging detection-job network behavior, reach for these facts.
 
 ## Overview
 
