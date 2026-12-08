@@ -4,6 +4,19 @@ This file provides guidance to Claude Code (and other coding agents) when workin
 
 ## Project Overview
 
+**Lifecycle:** the standalone detector is deprecated. Current gh-aw releases
+bundle a JavaScript detector in `github/gh-aw`; the descriptions below document
+the legacy Go implementation and its older compiled integrations. Preserve all
+published release tags, binaries, checksums, and the current Latest release so
+older locks continue to run. Keep this repository available for analysis and
+legacy reproduction; route current detector development upstream. See
+[`DEPRECATION.md`](DEPRECATION.md) for workflow policy and issue triage.
+
+The smoke, parity, version-drift, failure-monitor, issue-digest, maintenance, and
+rolling-publication workflows are retired from automatic operation. Do not
+restore their schedules or upgrade their historical locks as routine upkeep.
+Daily statistics, CI, and manual replay remain useful for analysis.
+
 `gh-aw-threat-detection` is the **threat detection component** for [GitHub Agentic Workflows (`gh-aw`)](https://github.com/github/gh-aw). It is a **Go CLI** (`threat-detect`) that analyzes artifacts produced by AI agents — prompts, agent output, git patches, comment memory — and decides whether to allow or block the downstream `safe-outputs` job.
 
 The component runs in two main contexts:
@@ -138,14 +151,14 @@ Three workflows orchestrate releases:
 3. `.github/workflows/promote-release.yml` — manual; gated by `release-promote`; re-downloads the asset, verifies its sha256 against the recorded value, and marks the GitHub release **Latest** (stable).
 
 `release-targets.txt` is the canonical platform/asset matrix consumed by both
-tagged and rolling release workflows. The Release Platform Parity workflow
-checks it against the supported asset names in `gh-aw`'s installer.
+tagged and rolling release workflows. The retired, manual-only Release Platform Parity workflow
+can compare it against the supported asset names in `gh-aw`'s installer.
 
 The `latest` (non-prerelease) GitHub release and "Latest" badge **only move on explicit promotion** — never automatically.
 
 ## Smoke Workflows
 
-This repo runs daily AW smoke tests against all three engines:
+This repo retains disabled, manual-only AW smoke definitions for all three engines:
 
 - `.github/workflows/smoke-{copilot,claude,codex}-standalone.{md,lock.yml}` — gh-aw natively downloads this repo's released `threat-detect` binary (the external detector path is the compile-time default; no `features` opt-in needed), runs it under AWF, and concludes from the structured `detection_result.json`. The `.lock.yml` files are compiled by `gh aw compile`. The locks call gh-aw's `conclude_threat_detection.sh`, which parses no JSON itself — it checks `threat-detect` is on `PATH` and then `exec`s `threat-detect conclude`. It passes no `--full-result-file`, so the conventional sibling is derived and the smokes' job logs **do** show reasons and `⚠️` warnings.
 

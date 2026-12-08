@@ -2,7 +2,6 @@
 description: Daily scan of github/gh-aw agentic-workflow runs for failing threat-detection jobs; files a basic report issue linking to them for follow-up investigation
 on:
   workflow_dispatch:
-  schedule: daily
 permissions:
   contents: read
   copilot-requests: write

@@ -98,6 +98,17 @@ steps:
 
 # Detection Stats Daily
 
+## Legacy collector limitation
+
+This repository's standalone detector is deprecated. Current gh-aw releases use
+a bundled JavaScript detector, but this collector has not yet been migrated.
+It excludes executed JS detection jobs as built-in and can misclassify skipped
+jobs as external. Its rates therefore do not measure current gh-aw detector
+health. Keep collecting the historical data, but include the warning specified
+under Output in every report until collection and history are migrated.
+When no verdicts were collected, explicitly say there is no verdict coverage;
+do not describe those runs as clean or a zero threat rate as proof of safety.
+
 You report **daily statistics** on the `detection` job of agentic workflow runs
 in a target repository (by default `github/gh-aw`), restricted to the runs that
 use the **external detector** — the `threat-detect` binary released by *this*
@@ -235,6 +246,9 @@ collection (no `summary.md`), which uses `noop` as described above.
 
 - Title: `Detection stats for <target repo> - <UTC date, YYYY-MM-DD>`
 - Body, in this order:
+  0. A warning: `**Legacy collector: this report excludes bundled JavaScript
+     detection and may misclassify skipped jobs. These rates do not measure
+     current gh-aw detector health.**`
   1. A one-line headline: the number of external-detector runs analysed, the
      detection-job error rate, the soft-failure count, and the threat rate.
   2. If the collection was truncated, a bolded warning line saying the figures

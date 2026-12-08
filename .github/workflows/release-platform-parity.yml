@@ -1,24 +1,7 @@
 name: Release Platform Parity
 
+# Deprecated: retained for manual legacy investigations only.
 on:
-  push:
-    branches: [main]
-    paths:
-      - release-targets.txt
-      - scripts/check-release-platforms.sh
-      - .github/workflows/release-platform-parity.yml
-      - .github/workflows/release.yml
-      - .github/workflows/publish-main.yml
-  pull_request:
-    branches: [main]
-    paths:
-      - release-targets.txt
-      - scripts/check-release-platforms.sh
-      - .github/workflows/release-platform-parity.yml
-      - .github/workflows/release.yml
-      - .github/workflows/publish-main.yml
-  schedule:
-    - cron: '0 9 * * *'
   workflow_dispatch:
 
 permissions:
