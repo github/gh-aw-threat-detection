@@ -2,7 +2,6 @@
 description: Daily scan of github/gh-aw for issues carrying the threat-detection label that have not been reported yet; opens a digest issue in this repository linking to them
 on:
   workflow_dispatch:
-  schedule: daily
 permissions:
   contents: read
   copilot-requests: write

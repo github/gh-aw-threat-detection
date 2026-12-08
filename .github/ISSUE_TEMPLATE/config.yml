@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Agentic Workflows threat detection
+    url: https://github.com/github/gh-aw/issues
+    about: Report current detector bugs and feature requests in gh-aw. This standalone detector is deprecated.
+  - name: Legacy releases and repository status
+    url: https://github.com/github/gh-aw-threat-detection/blob/main/DEPRECATION.md
+    about: Existing binaries are preserved for older workflows. Read the compatibility policy and analysis plans.

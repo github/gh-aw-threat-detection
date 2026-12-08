@@ -1,6 +1,7 @@
 name: gh-aw Version Check
 
-# Daily read-only check that the compiled agentic workflow `.lock.yml` files are
+# Retired: manual-only historical diagnostic; do not use to upgrade frozen locks.
+# Read-only check that the compiled agentic workflow `.lock.yml` files are
 # pinned to the versions every workflow tracks:
 #
 #   * all workflows  -> newest github/gh-aw release OR prerelease
@@ -31,9 +32,6 @@ name: gh-aw Version Check
 # token with the `workflows` permission, which the built-in GITHUB_TOKEN lacks.
 
 on:
-  schedule:
-    # Daily at 08:00 UTC.
-    - cron: '0 8 * * *'
   workflow_dispatch:
 
 permissions:

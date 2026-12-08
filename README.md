@@ -1,6 +1,19 @@
 # gh-aw-threat-detection
 
-Threat Detection component for [GitHub Agentic Workflows](https://github.com/github/gh-aw). Analyzes AI agent output for security threats including prompt injection, secret leaks, and malicious patches.
+> [!IMPORTANT]
+> **The standalone detector in this repository is deprecated.** Threat detection
+> is now maintained in [github/gh-aw](https://github.com/github/gh-aw), which ships
+> its detector as JavaScript bundled with the setup action. See the
+> [migration epic](https://github.com/github/gh-aw/issues/79611).
+>
+> **Existing release binaries remain available for older compiled workflows.**
+> Release tags, assets, checksums, and the current Latest release are preserved.
+> This repository remains available for legacy compatibility and detection
+> analysis. See [repository status and analysis plans](DEPRECATION.md).
+
+The documentation below describes the legacy Go `threat-detect` CLI. For current
+workflow integration and detector development, use
+[gh-aw](https://github.com/github/gh-aw).
 
 ## Contents
 
@@ -646,24 +659,11 @@ The `run_attempt` input is only safe for the latest attempt of a source run beca
 
 ## Stage Status and Decisions
 
-The extraction staging model is:
-- Stage 1: standalone repository
-- Stage 2: published release-asset binary
-- Stage 3: `github/gh-aw` integration
-
-Stage 1 is functionally represented in this repository.
-The standalone Go CLI, artifact reader, prompt builder, result parser, engine abstraction, W3C-style specification, unit tests, CI, and release workflow are present.
-Remaining work involves integration with `github/gh-aw` and production hardening in Stage 2/3, not additional JavaScript porting in this repository.
-
-Decisions for the unresolved extraction questions:
-
-- **JavaScript scripts**: detection setup and result parsing are implemented in Go here; the old GitHub Actions JavaScript scripts should not be needed once `gh-aw` switches to the released-binary contract.
-- **Engine CLIs**: do not bundle Copilot, Claude, or Codex CLIs into the detector binary. The detector invokes the selected engine CLI from `PATH` and forwards the `--model` value. Production `gh-aw` integration should install or provide the selected engine CLI in the detection job, then run the pinned detector binary downloaded from the GitHub Release in that same runner/AWF environment. This keeps the binary small, avoids runtime installation, and reuses the existing engine installation/authentication path.
-- **Custom steps**: custom `threat-detection.steps` remain orchestrator-owned. They should run before or after the detector in the `gh-aw` job rather than being passed into the detector as arbitrary scripts.
-- **Backward compatibility**: do not ship a long-lived dual-mode compatibility window. Stage 3 should switch `gh-aw` to the pinned detector binary path after Stage 4 validation passes; users that need inline detection can pin an older `gh-aw` release. A temporary internal fallback is acceptable during implementation only, but should not become a documented public feature flag unless Stage 4 exposes a blocking compatibility issue.
-- **Ollama/LlamaGuard**: keep this as a custom-step pattern unless a dedicated detector variant is explicitly required.
-- **Version coupling**: use strict, semver-compatible release tags and have `gh-aw` pin a specific `DefaultThreatDetectionVersion`, matching the firewall pattern.
-- **Isolation**: the detector should run in the standard detection job initially. Running the detector itself inside an additional firewall/isolation layer can be evaluated later.
+The extraction into a standalone Go detector is historical. Current gh-aw
+releases bundle JavaScript detection with the setup action. This repository
+preserves the legacy implementation and releases for existing compiled locks;
+new detector behavior belongs upstream. See [repository status](DEPRECATION.md)
+for the compatibility commitment, analysis roadmap, and issue review.
 
 ## Release Asset Setup
 
@@ -672,10 +672,9 @@ workflow builds Linux and macOS binaries for amd64 and arm64, records each
 asset's sha256 in the release notes, and attaches them (plus a shared
 `checksums.txt`) to a GitHub **prerelease** using the automatic `GITHUB_TOKEN`
 with `contents: write`. `release-targets.txt` is the canonical build matrix for
-both tagged and rolling releases. The scheduled Release Platform Parity workflow
-checks that every asset requested by `gh-aw`'s installer is published. The
-standalone detector also ships macOS assets, while the gh-aw installer currently
-supports Linux only.
+legacy tagged and rolling releases. Automatic rolling publication and Release
+Platform Parity checks are disabled. Existing release assets and checksums remain
+available unchanged for older compiled workflows.
 
 ### Checksum contract and independent pinning
 
@@ -744,7 +743,11 @@ This repository includes three Agentic Workflows smoke tests, one per engine:
 - `.github/workflows/smoke-claude-standalone.md`
 - `.github/workflows/smoke-codex-standalone.md`
 
-Each runs daily and by `workflow_dispatch`. The top-level `Smoke` workflow can be dispatched manually to start all three at once. The matching `.lock.yml` files are the compiled AW workflows. gh-aw natively downloads this repo's released binary matching the runner platform (the external detector path is the compile-time default), runs it under AWF, and reads the structured `detection_result.json` to conclude. The detector version they install is resolved at run time — see [Detector Version Selection](#detector-version-selection).
+These workflows and the top-level `Smoke` dispatcher are disabled in GitHub
+Actions. Their schedules have been removed; manual definitions are retained for
+legacy investigations. Their historical compiled locks download this repo's Go
+binary and run it under AWF. They do not test the bundled JS detector in current
+gh-aw. Re-enabling them requires a deliberate maintenance decision.
 
 **The smokes do exercise `threat-detect conclude`.** The compiled locks call gh-aw's `conclude_threat_detection.sh`, which does no JSON parsing of its own: it verifies `threat-detect` is on `PATH` and then `exec`s `threat-detect conclude --result-file … --detection-log …`. Because it passes no `--full-result-file`, the conventional sibling (`detection_result_full.json`) is derived and the reasons *are* recovered into the smokes' job logs, as are any `⚠️` warnings. The full result is written next to the result file and is not uploaded — the detection artifact lists `detection_result.json` by exact filename rather than a glob, so the companion never leaves the runner. Use [`replay-detection.yml`](#replay-workflow) when you want to rerun detection against a past run's artifacts, rather than as a way to see reasons.
 
@@ -771,31 +774,27 @@ deterministic.
 
 ### Detector Version Selection
 
-The smoke workflows do **not** pin a detector version. gh-aw emits the literal `latest` to `install_threat_detect_binary.sh`, which resolves it at run time via `GET /repos/github/gh-aw-threat-detection/releases/latest` — the newest **non-prerelease** release. Promoting a detector release is therefore all it takes to put that build in front of the smokes; no recompile, no new gh-aw release.
+Older compiled locks either pin a detector tag or resolve `latest` at runtime.
+The retained smoke locks currently pin `v0.5.2`. Preserve all published versions
+and the current Latest release (`v0.5.3`) so both installation forms continue to
+work. Promotion alone does not update a pinned lock.
 
-> [!NOTE]
-> This repo previously carried a `smoke-<engine>-standalone-latest` counterpart of each smoke, compiled by a gh-aw whose `constants.DefaultThreatDetectVersion` had been patched to the newest detector build. That existed only because the constant used to be a hard-pinned tag that could not be moved without a new gh-aw release. gh-aw v0.86.x changed the default to `latest`, so those variants — and the patched-compiler build step they required — were removed.
-
-Because `releases/latest` ignores prereleases, an **unpromoted** prerelease is never picked up automatically. To exercise one before promoting it, dispatch [`.github/workflows/replay-detection.yml`](.github/workflows/replay-detection.yml) with `detector_source=release`, `detector_ref=<prerelease tag>`, and `use_awf=true` against a prior gh-aw run's artifacts.
+Use the manual [replay workflow](#replay-workflow) with `detector_source=release`
+and an explicit `detector_ref` to investigate a particular legacy version.
 
 ### Keeping the Compiled Locks Current
 
-Every compiled workflow lock tracks a single gh-aw version: the newest `github/gh-aw` release **or prerelease**, whichever was published most recently (drafts and non-`v<digit>` tags ignored). There are no per-workflow categories — a bump recompiles all the locks together.
+The daily version-drift checker is disabled. Retired workflows retain their
+historical compiler and detector pins; they no longer track every gh-aw release.
+When changing their sources, regenerate the affected locks with the same pinned
+compiler. Upgrade retained analysis automation separately when needed, reviewing
+its behavior against current gh-aw.
 
-The `.github/workflows/gh-aw-version-check.yml` workflow runs daily (and on demand). It is **read-only** — it builds and compiles nothing. It reads the `compiler_version` already baked into each `.lock.yml`, compares it against that single target, and, when any lock is stale, opens (or updates) a single tracking issue listing every workflow that needs regenerating and the target version. When everything is in sync it closes that issue.
-
-Regenerating the locks is a **separate, manual, human-reviewed step** because pushing changes under `.github/workflows/` requires a token with the `workflows` permission, which the built-in `GITHUB_TOKEN` lacks. Follow the [`update-workflow-versions`](skills/update-workflow-versions/SKILL.md) skill: recompile the affected sources with the target gh-aw version, then open a PR.
-
-**Tag → test → promote loop:**
-
-1. Cut a release tag (`create-release-tag.yml`); `release.yml` publishes a version-tagged **prerelease** with the recorded asset sha256.
-2. Optionally exercise the prerelease under AWF via `replay-detection.yml` with `detector_source=release`, `detector_ref=<prerelease tag>`, and `use_awf=true`, as described above.
-3. Promote with `promote-release.yml`; it re-verifies the asset sha256 and marks the release **Latest** (stable). The smokes pick up the promoted tag on their next run with no recompile.
-
-> [!NOTE]
-> `gh-aw-version-check.yml` only needs `contents: read` and `issues: write` — it detects drift and files an issue, but never pushes. Regenerating the `*.lock.yml` files (via the `update-workflow-versions` skill) is done by a maintainer/agent whose credentials carry the `workflows` permission.
->
-> If you build the gh-aw compiler from source rather than installing the released extension, you must pass **both** `-X main.version=<TAG>` and `-X main.isRelease=true`. Without the latter, gh-aw normalizes the emitted `compiler_version` / `GH_AW_VERSION` to `dev` and skips release-only generation.
+The [workflow-version skill](skills/update-workflow-versions/SKILL.md) documents
+compiler acquisition and regeneration mechanics. The deprecation policy takes
+precedence over its historical instructions to upgrade all locks and run smokes.
+Manual tag, release, and promotion workflows remain for deliberate compatibility
+maintenance; this transition does not publish or promote a release.
 
 Copilot workflows and their detection jobs use the built-in Actions token with `permissions: copilot-requests: write`; no Copilot Actions secret is required.
 
@@ -814,6 +813,12 @@ Optional Actions variables:
 | `GH_AW_MODEL_DETECTION_COPILOT`, `GH_AW_MODEL_DETECTION_CLAUDE`, `GH_AW_MODEL_DETECTION_CODEX` | Override the detection model for each engine. When `--model` is not passed, the detector reads the variable matching the selected engine; if it is unset, it falls back to the engine CLI's native model env var (`COPILOT_MODEL` for copilot, `ANTHROPIC_MODEL` for claude). |
 
 ### Detection Statistics Workflow
+
+> [!WARNING]
+> The daily workflow is retained, but its collector still measures the legacy
+> external-binary population. It does not measure the bundled JS detector and
+> can misclassify skipped jobs after the migration. Do not interpret its 0%
+> figures as current gh-aw detector health. See the [analysis migration plan](DEPRECATION.md).
 
 `.github/workflows/detection-stats-daily.md` (compiled to `detection-stats-daily.lock.yml`) is a daily agentic workflow that reports **error rates and detection results** for the `detection` jobs of another repository's agentic workflow runs — by default `github/gh-aw` — restricted to the runs that use the external `threat-detect` binary this repository ships.
 
@@ -891,16 +896,14 @@ specs/                 W3C-style specifications (detection behavior + usage)
 
 ## Integration with gh-aw
 
-`gh-aw` references this component via:
+Current [gh-aw](https://github.com/github/gh-aw) releases ship JavaScript detection
+and conclusion with their setup action. New integrations and detector fixes
+belong there.
 
-```go
-const DefaultThreatDetectionRepo    = "github/gh-aw-threat-detection"
-const DefaultThreatDetectionVersion = "v0.0.2"
-```
-
-The detection job in compiled workflows downloads the pinned `threat-detect`
-release asset matching the runner operating system and architecture and runs it
-instead of inline AI engine invocation.
+Older compiled workflows still download `threat-detect` from this repository,
+using either a pinned release tag or the Latest release. Those existing tags,
+assets, and checksums are retained. Deprecation does not require recompiling
+those workflows or changing their download URLs.
 
 ## Specification
 

@@ -2,7 +2,6 @@
 description: Daily scan of github/gh-aw releases and prereleases published since the last run; opens an issue summarizing every threat-detection-related change (with PR links) so this repository stays in parity with the main gh-aw workflow
 on:
   workflow_dispatch:
-  schedule: daily
 permissions:
   contents: read
   copilot-requests: write
