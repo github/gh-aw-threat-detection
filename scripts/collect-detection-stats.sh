@@ -852,7 +852,6 @@ for kind, group in s["comparison"]["populations"].items():
     w(f"| {kind} | {group['attempts']} | {group['failures']} | {rate(group['failures'], group['attempts'])} | "
       f"{group['verdicts']} | {group['threats']} | {rate(group['threats'], group['verdicts'])} | {group['comparable']} |")
 w("")
-w("<!-- detection-stats:v2 " + json.dumps(s["comparison"], separators=(",", ":")) + " -->")
 if c["rates_cover_partial_day"]:
     w("")
     w("> **The rates below cover only the inspected part of the day.** "

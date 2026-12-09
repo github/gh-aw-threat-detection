@@ -187,8 +187,9 @@ are not missing verdicts, and threat findings are not tooling failures.
 
 Compare compatible populations only: at least 100 current and baseline observations,
 and an absolute increase of 5 percentage points in failure or threat rate. Baselines
-pool up to seven earlier comparable report dates. Preserve the exact v2 marker in
-published summaries; do not reuse old cache-memory history. Never close a report
+pool up to seven earlier comparable report dates. Read v2 comparison data from the source run's stats.json artifact; never rely on
+HTML markers in rendered issues. Preserve the visible Collected by link and
+validate source runs/artifact identity. Do not reuse old cache-memory history. Never close a report
 assigned to davidslater; recheck before mutation and assign regressions before
 cleanup. Retain the latest issue. Test with `make test-scripts`.
 
