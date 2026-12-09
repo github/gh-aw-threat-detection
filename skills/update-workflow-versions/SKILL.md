@@ -6,8 +6,8 @@ description: Upgrade the retained agentic workflow locks by recompiling their Ma
 # Update retained workflow versions
 
 Use this skill when upgrading gh-aw or regenerating an edited agentic workflow.
-The standalone detector is deprecated. `detection-stats-daily.md` is currently the
-only retained agentic source; the retired smokes, monitors, parity checks, and
+The standalone detector is deprecated. `detection-stats-daily.md` and `detection-stats-triage.md` are the
+retained agentic sources; the retired smokes, monitors, parity checks, and
 maintenance workflow must not be restored. See [repository status](../../DEPRECATION.md).
 
 ## Choose and acquire the compiler
@@ -27,7 +27,7 @@ Compile the retained source with matching compiler and runtime versions:
 
 ```bash
 gh aw compile --action-mode action --action-tag <TAG> --no-check-update \
-  .github/workflows/detection-stats-daily.md
+  .github/workflows/detection-stats-daily.md .github/workflows/detection-stats-triage.md
 ```
 
 A standalone released binary accepts the same arguments. If more analysis
@@ -46,8 +46,8 @@ detector; do not inject a legacy `threat-detect` binary pin into the stats lock.
   ensure setup-action references use the matching release.
 - Confirm bundled `detect_threats.cjs` execution replaces the old binary installer.
 - Preserve the stats collector job, token isolation, daily/manual triggers,
-  artifact handoff, and legacy-population warning. Recompilation upgrades the
-  workflow runtime; it does not migrate the statistics collector itself.
+  artifact handoff, v2 population boundaries, triage thresholds and protection of
+  assigned reports. Recompilation alone does not migrate collector semantics.
 - Review any generated action-lock or `.gitattributes` changes and compiler
   warnings. Verify that no retired workflow was regenerated.
 - Run the repository's required validation and inspect the diff before publishing.

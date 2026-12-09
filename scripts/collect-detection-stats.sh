@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # Collect daily statistics about the `detection` jobs of agentic workflow runs
-# in a target repository (by default github/gh-aw), restricted to the runs that
-# use the external detector shipped by this repository.
+# in a target repository (by default github/gh-aw), across bundled JS, legacy
+# binary, inline, and unknown detector implementations.
 #
 # The script is deliberately deterministic: it does all of the paginated,
 # rate-limited data collection so that an agentic workflow only has to read a
@@ -45,12 +45,9 @@ REQUEST_PAUSE_SECONDS="${REQUEST_PAUSE_SECONDS:-0.1}"
 # window holding more than this must be bisected.
 readonly WINDOW_RESULT_CAP=1000
 readonly PER_PAGE=100
-# A job step with this name is emitted only when gh-aw installs the external
-# `threat-detect` binary released by this repository. Since gh-aw PR #54111
-# the `gh-aw-detection` feature defaults to enabled, so the marker is present
-# on every compiled workflow that does not explicitly opt out with
-# `features: gh-aw-detection: false` in frontmatter.
+# Positive legacy evidence only. Absence never proves another implementation.
 readonly EXTERNAL_DETECTOR_STEP="Install threat-detect binary"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly DETECTION_JOB_NAME="detection"
 readonly DETECTION_ARTIFACT_NAME="detection"
 readonly DETECTION_RUNS_ISSUE_TITLE="[aw] Detection Runs"
@@ -99,36 +96,17 @@ case "$TARGET_REPO" in
 esac
 
 if [ -z "${TARGET_DATE:-}" ]; then
-  TARGET_DATE="$(date -u -d 'yesterday' +%Y-%m-%d)"
+  TARGET_DATE="$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc)-timedelta(days=1)).date())')"
 fi
 case "$TARGET_DATE" in
   [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) : ;;
   *) die "TARGET_DATE must be a UTC date in YYYY-MM-DD form, got: ${TARGET_DATE}" ;;
 esac
-[ "$(date -u -d "${TARGET_DATE}" +%Y-%m-%d 2>/dev/null || true)" = "$TARGET_DATE" ] ||
+[ "$(python3 -c 'from datetime import date; import sys; print(date.fromisoformat(sys.argv[1]))' "$TARGET_DATE" 2>/dev/null || true)" = "$TARGET_DATE" ] ||
   die "TARGET_DATE is not a real calendar date: ${TARGET_DATE}"
 
 WINDOW_FROM="${TARGET_DATE}T00:00:00Z"
 WINDOW_TO="${TARGET_DATE}T23:59:59Z"
-
-# gh-aw PR #54111 (merged 2026-08-20T01:27:02Z) made the external threat
-# detector the compile-time default. Runs on days before the cutover cannot
-# assume that default: workflows compiled from earlier gh-aw versions used
-# built-in detection when no `gh-aw-detection` flag was present. When the
-# collector is re-run for a pre-cutover day, keep residual `.lock.yml` runs
-# with no direct evidence in the `unknown` bucket rather than mis-labelling
-# them external. Overrideable so a future flip can be recorded without a
-# code change.
-GHAW_EXTERNAL_DEFAULT_DATE="${GHAW_EXTERNAL_DEFAULT_DATE:-2026-08-20}"
-case "$GHAW_EXTERNAL_DEFAULT_DATE" in
-  [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) : ;;
-  *) die "GHAW_EXTERNAL_DEFAULT_DATE must be YYYY-MM-DD, got: ${GHAW_EXTERNAL_DEFAULT_DATE}" ;;
-esac
-if [ "$TARGET_DATE" \< "$GHAW_EXTERNAL_DEFAULT_DATE" ]; then
-  EXTERNAL_DEFAULT_APPLIES=false
-else
-  EXTERNAL_DEFAULT_APPLIES=true
-fi
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -296,21 +274,21 @@ collect_window() {
 
   if [ "$total_count" -gt "$WINDOW_RESULT_CAP" ]; then
     local from_epoch to_epoch mid
-    from_epoch="$(date -u -d "$from" +%s)"
-    to_epoch="$(date -u -d "$to" +%s)"
+    from_epoch="$(python3 -c 'from datetime import datetime; import sys; print(int(datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")).timestamp()))' "$from")"
+    to_epoch="$(python3 -c 'from datetime import datetime; import sys; print(int(datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")).timestamp()))' "$to")"
     if [ "$depth" -ge 12 ] || [ $(( to_epoch - from_epoch )) -lt 2 ]; then
       note_truncation "window ${from}..${to} holds ${total_count} runs but cannot be split further; only the first ${WINDOW_RESULT_CAP} are counted"
     else
       mid=$(( from_epoch + (to_epoch - from_epoch) / 2 ))
       log "window ${from}..${to} has ${total_count} runs; bisecting"
-      collect_window "$from" "$(date -u -d "@${mid}" +%Y-%m-%dT%H:%M:%SZ)" $(( depth + 1 ))
-      collect_window "$(date -u -d "@$(( mid + 1 ))" +%Y-%m-%dT%H:%M:%SZ)" "$to" $(( depth + 1 ))
+      collect_window "$from" "$(python3 -c 'from datetime import datetime, timezone; import sys; print(datetime.fromtimestamp(int(sys.argv[1]), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$mid")" $(( depth + 1 ))
+      collect_window "$(python3 -c 'from datetime import datetime, timezone; import sys; print(datetime.fromtimestamp(int(sys.argv[1]), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$(( mid + 1 ))")" "$to" $(( depth + 1 ))
       return 0
     fi
   fi
 
   while :; do
-    jq -c '.workflow_runs[] | {id, name, path, event, status, conclusion, created_at, updated_at, html_url, run_attempt, head_branch}' "$body" >>"$RUNS_FILE"
+    jq -c '.workflow_runs[] | {id, name, path, event, status, conclusion, created_at, updated_at, html_url, run_attempt, head_branch, head_sha}' "$body" >>"$RUNS_FILE"
     local fetched
     fetched="$(jq -r '.workflow_runs | length' "$body")"
     [ "$fetched" -lt "$PER_PAGE" ] && break
@@ -421,9 +399,10 @@ while IFS= read -r run; do
             # Raw evidence only. A job that was skipped, cancelled early or
             # failed during setup reports few or no steps, so the absence of
             # the marker here does NOT mean the run used the built-in
-            # detector; the workflow-level rollup below resolves that.
+            # detector; compiled recipe inspection below resolves that.
             marker_seen: (($names | index($marker)) != null),
             steps_seen: ($names | length),
+            intentional_skip: any($job.steps[]?; .name == "Upload skipped detection execution evidence" and .conclusion == "success"),
             failed_steps: (($job.steps // [])
               | map(select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled"))
               | map(.name))
@@ -433,77 +412,36 @@ while IFS= read -r run; do
   jobs_scanned=$(( jobs_scanned + 1 ))
 done < <(jq -c '.[]' "${WORK_DIR}/agentic-runs.json")
 
-# Resolve which detector each run used.
-#
-# The marker step is only observable on a detection job that got far enough to
-# reach it. Classifying per run would therefore drop exactly the failures this
-# report exists to measure (skipped jobs, cancellations, setup failures) into
-# the wrong bucket. Roll the evidence up to the workflow path instead, both
-# ways.
-#
-# External evidence: any run on the path emitted the `Install threat-detect
-# binary` step. One such observation is enough — the step is emitted at
-# compile time and the workflow can't switch detectors mid-day.
-#
-# Built-in evidence: a run on the path had a *successful* `detection` job with
-# steps but no marker. `success` matters: a job that failed during
-# `Setup Scripts` (before the install step's position) is not evidence that
-# the workflow opted out — its own step list is truncated for the same reason
-# skipped and cancelled jobs' are, so treating it as built-in evidence would
-# mis-classify sibling runs on external workflows that had a bad setup day.
-# A completed `success` job, on the other hand, ran to the end of the
-# detection recipe; if it never mentioned the marker it really is built-in.
-#
-# Since gh-aw PR #54111 the external detector is the compile-time default, so
-# an agentic `.lock.yml` run with no evidence either way is far more likely
-# external than built-in. On or after `$default_date` we default residual
-# agentic runs to `external`; before the cutover we leave them `unknown`
-# rather than back-date the new default onto historical runs.
-jq -s --argjson external_default_applies "$EXTERNAL_DEFAULT_APPLIES" '
-  . as $records
-  | ($records | map(select(.detection.marker_seen == true) | .path) | unique) as $external_paths
-  | ($records
-      | map(select(
-          .detection.state == "present"
-          and .detection.marker_seen == false
-          and .detection.status == "completed"
-          and .detection.conclusion == "success"
-          and (.detection.steps_seen // 0) > 0)
-        | .path)
-      | unique) as $builtin_paths
-  | ($records
-      | map(select(.path | test("\\.lock\\.ya?ml$"))) | map(.path) | unique) as $agentic_paths
-  | $records
-  | map(
-      if .detection.state != "present" then .
-      else
-        . as $r
-        | .detection.detector =
-            (if $r.detection.marker_seen then "external"
-             elif ($external_paths | index($r.path)) then "external"
-             elif ($builtin_paths | index($r.path)) then "builtin"
-             # A completed *and successful* job that ran its steps and never
-             # mentioned the marker really did use gh-aw'"'"'s built-in
-             # detection. A failed or cancelled job with a truncated step
-             # list is inconclusive and falls through to the residual rules
-             # below.
-             elif $r.detection.status == "completed"
-               and $r.detection.conclusion == "success"
-               and $r.detection.steps_seen > 0 then "builtin"
-             # No conclusive evidence either way. External is the compile-
-             # time default for `.lock.yml` workflows since gh-aw #54111, so
-             # from that cutover forward residual agentic runs count as
-             # external. Before the cutover the default was built-in, so
-             # residual runs stay `unknown` rather than being back-labelled.
-             # Non-agentic paths shouldn'"'"'t reach this branch (they were
-             # filtered out earlier), but stay defensive if they do.
-             elif $external_default_applies and ($agentic_paths | index($r.path)) then "external"
-             else "unknown" end)
-      end)
-' "$RECORDS_FILE" >"${WORK_DIR}/records.json"
+# Classify the actual compiled recipe at each run revision. A path can change
+# implementation during a day; never roll evidence across different revisions
+# or assume a detector based on the calendar date. Unreadable recipes remain
+# unknown. Direct legacy install-step evidence is still usable without source.
+jq -s '.' "$RECORDS_FILE" >"${WORK_DIR}/records-raw.json"
+: >"${WORK_DIR}/recipes.jsonl"
+while IFS= read -r recipe; do
+  recipe_path="$(jq -r '.path' <<<"$recipe")"
+  recipe_sha="$(jq -r '.sha' <<<"$recipe")"
+  recipe_url="${API_URL}/repos/${TARGET_REPO}/contents/$(printf '%s' "$recipe_path" | jq -sRr @uri)?ref=${recipe_sha}"
+  kind=unknown
+  if api_request "$recipe_url" "${WORK_DIR}/recipe.json"; then
+    kind="$(python3 "${SCRIPT_DIR}/detection_stats.py" classify "${WORK_DIR}/recipe.json")"
+  fi
+  jq -nc --arg path "$recipe_path" --arg sha "$recipe_sha" --arg kind "$kind" \
+    '{path:$path, sha:$sha, kind:$kind}' >>"${WORK_DIR}/recipes.jsonl"
+done < <(jq -c '[.[] | select(.detection.state == "present" and .event != "pull_request_target")
+  | {path, sha: .head_sha} | select(.sha != null and (.sha | test("^[a-f0-9]{40}$")))]
+  | unique_by([.path,.sha])[]' "${WORK_DIR}/records-raw.json")
+jq -s '.' "${WORK_DIR}/recipes.jsonl" >"${WORK_DIR}/recipes.json"
+jq --slurpfile recipes "${WORK_DIR}/recipes.json" '
+  map(. as $r | if .detection.state != "present" then . else
+    .detection.detector = (if .detection.marker_seen then "legacy_binary"
+      elif .event == "pull_request_target" then "unknown"
+      else ([$recipes[0][] | select(.path == $r.path and .sha == $r.head_sha) | .kind][0] // "unknown") end)
+    end)
+' "${WORK_DIR}/records-raw.json" >"${WORK_DIR}/records.json"
 
 ##############################################################################
-# Phase 3: fetch the published detection verdict for external-detector runs.
+# Phase 3: fetch the published detection verdict for all detector implementations.
 #
 # The detection job uploads `detection_result.json` as an artifact named
 # `detection`. Its absence on a job that ran is the reliable signal that
@@ -515,9 +453,9 @@ VERDICTS_FILE="${WORK_DIR}/verdicts.jsonl"
 : >"$VERDICTS_FILE"
 
 if [ "$FETCH_RESULTS" = "true" ]; then
-  # Only runs where an external detection job actually executed can have a
+  # Only completed, non-skipped detection jobs can have a
   # verdict; skipped jobs never upload the artifact.
-  jq -c '[.[] | select(.detection.state == "present" and .detection.detector == "external" and .detection.status == "completed" and .detection.conclusion != "skipped") | {run_id: .id}]' \
+  jq -c '[.[] | select(.detection.state == "present" and .detection.status == "completed" and .detection.conclusion != "skipped" and .detection.intentional_skip != true) | {run_id: .id}]' \
     "${WORK_DIR}/records.json" >"${WORK_DIR}/verdict-targets.json"
   verdict_targets="$(jq 'length' "${WORK_DIR}/verdict-targets.json")"
   log "Fetching detection verdicts for ${verdict_targets} runs"
@@ -601,7 +539,7 @@ if [ "$FETCH_RESULTS" = "true" ]; then
     fi
     # `reasons` is deliberately empty in the published result; only the three
     # booleans are meaningful here.
-    if ! jq -e 'has("prompt_injection") and has("secret_leak") and has("malicious_patch")' "$result_json" >/dev/null 2>&1; then
+    if ! jq -e '[.prompt_injection, .secret_leak, .malicious_patch] | all(.[]; type == "boolean")' "$result_json" >/dev/null 2>&1; then
       jq -nc --argjson id "$run_id" '{run_id: $id, result: "malformed"}' >>"$VERDICTS_FILE"
       continue
     fi
@@ -700,7 +638,7 @@ jq -n \
   | ($verdicts | map({key: (.run_id | tostring), value: .}) | from_entries) as $vmap
   | ($reasons | map(select(.run_id != null)) | map({key: .run_id, value: .}) | from_entries) as $rmap
   | ($records
-      | map(select(.detection.state == "present" and .detection.detector == "external"))
+      | map(select(.detection.state == "present"))
       | map(. + {
           verdict: ($vmap[(.id | tostring)] // null),
           reported: ($rmap[(.id | tostring)] // null)
@@ -714,6 +652,7 @@ jq -n \
   | (($ext | length) as $n
      | def pct($k): if $n == 0 then 0 else (($k * 10000 / $n) | round) / 100 end;
      {
+      schema_version: 2,
       date: $date,
       repository: $repo,
       window: {from: $from, to: $to},
@@ -735,8 +674,10 @@ jq -n \
         runs_without_detection_job: ($records | map(select(.detection.state == "absent")) | length),
         runs_unknown: ($records | map(select(.detection.state == "unknown")) | length),
         runs_not_inspected: ($records | map(select(.detection.state == "not_inspected")) | length),
-        external_detector_runs: $n,
-        builtin_detector_runs: ($records | map(select(.detection.detector == "builtin")) | length),
+        detector_runs: $n,
+        bundled_detector_runs: ($records | map(select(.detection.detector == "bundled_js")) | length),
+        external_detector_runs: ($records | map(select(.detection.detector == "legacy_binary")) | length),
+        inline_detector_runs: ($records | map(select(.detection.detector == "inline")) | length),
         indeterminate_detector_runs: ($records | map(select(.detection.detector == "unknown")) | length)
       },
       job_outcomes: ($ext
@@ -758,7 +699,7 @@ jq -n \
           # that out explicitly instead of lumping them into not_fetched,
           # which is reserved for eligible targets the collector never
           # reached (budget exhausted, etc.).
-          elif .detection.conclusion == "skipped"
+          elif .detection.intentional_skip == true or .detection.conclusion == "skipped"
                or .detection.status != "completed" then "skipped"
           else "not_fetched" end)
               | group_by(.) | map({key: .[0], value: length}) | from_entries) end),
@@ -804,7 +745,7 @@ jq -n \
             conclusion: (.detection.conclusion // .detection.status),
             failed_steps: (.detection.failed_steps // []),
             verdict: (if .verdict != null then .verdict.result
-                      elif .detection.conclusion == "skipped"
+                      elif .detection.intentional_skip == true or .detection.conclusion == "skipped"
                            or .detection.status != "completed" then "skipped"
                       else "not_fetched" end),
             threats: (if .verdict.result == "present" then
@@ -825,6 +766,10 @@ jq -n \
         | map(del(.severity))),
       records: ($ext | map({
           workflow: .name,
+          workflow_path: .path,
+          head_sha: .head_sha,
+          detector: .detection.detector,
+          intentional_skip: .detection.intentional_skip,
           run_id: .id,
           run_url: .html_url,
           event: .event,
@@ -833,16 +778,18 @@ jq -n \
           job_conclusion: .detection.conclusion,
           failed_steps: (.detection.failed_steps // []),
           verdict: (if .verdict != null then .verdict.result
-                    elif .detection.conclusion == "skipped"
+                    elif .detection.intentional_skip == true or .detection.conclusion == "skipped"
                          or .detection.status != "completed" then "skipped"
                     else "not_fetched" end),
-          prompt_injection: (.verdict.prompt_injection // null),
-          secret_leak: (.verdict.secret_leak // null),
-          malicious_patch: (.verdict.malicious_patch // null),
+          prompt_injection: .verdict.prompt_injection,
+          secret_leak: .verdict.secret_leak,
+          malicious_patch: .verdict.malicious_patch,
           reported_reason: (.reported.reason // null)
         }))
     })
 ' >"${OUTPUT_DIR}/stats.json"
+
+python3 "${SCRIPT_DIR}/detection_stats.py" enrich "${OUTPUT_DIR}/stats.json"
 
 python3 - "${OUTPUT_DIR}/stats.json" "${OUTPUT_DIR}/summary.md" <<'PY'
 import json
@@ -876,8 +823,9 @@ w("|---|---|")
 w(f"| Workflow runs in window | {t['runs_in_window']} |")
 w(f"| Agentic runs (`*.lock.yml`) | {t['agentic_runs']} |")
 w(f"| Runs with a `detection` job | {t['runs_with_detection_job']} |")
-w(f"| ... using the external detector | {t['external_detector_runs']} |")
-w(f"| ... using the built-in detector | {t['builtin_detector_runs']} |")
+w(f"| ... using the legacy binary | {t['external_detector_runs']} |")
+w(f"| ... using bundled JS | {t['bundled_detector_runs']} |")
+w(f"| ... using inline detection | {t['inline_detector_runs']} |")
 w(f"| ... detector could not be determined | {t['indeterminate_detector_runs']} |")
 w(f"| Agentic runs without a `detection` job | {t['runs_without_detection_job']} |")
 if t["runs_unknown"]:
@@ -885,14 +833,26 @@ if t["runs_unknown"]:
 if t["runs_not_inspected"]:
     w(f"| Runs never inspected (budget exhausted) | {t['runs_not_inspected']} |")
 w("")
-w("All rates below are over the **external detector** population "
-  f"({t['external_detector_runs']} runs). Since gh-aw #54111 the external "
-  "detector is the compile-time default; a run counts as external when its "
-  "`detection` job showed the `Install threat-detect binary` step, when "
-  "another run of the same workflow did that day, or when the workflow is "
-  "`.lock.yml` and no run showed the built-in shape (a completed detection "
-  "job with steps but no marker). Runs on a workflow that opted out with "
-  "`features: gh-aw-detection: false` count as built-in.")
+w("Job outcome rates cover all detection jobs, including unknown implementations. "
+  "Implementation comes from the compiled recipe at the run revision or an explicit "
+  "legacy installer step, never a date-based default. Unavailable/ambiguous recipes "
+  "remain unknown. Skips, cancellations and collection failures remain visible.")
+w("")
+w("## Comparable detector populations")
+w("")
+w("Failure rates exclude intentional skips/cancellations and count confirmed tooling "
+  "failures, including missing or malformed verdicts; threat findings are separate. "
+  "Threat rates use parsed verdicts. Unknown implementations or incomplete evidence "
+  "disable automated comparison. Zero verdicts means no verdict coverage.")
+w("")
+w("| Detector | Attempts | Failures | Failure rate | Verdicts | Threats | Threat rate | Comparable |")
+w("|---|---|---|---|---|---|---|---|")
+for kind, group in s["comparison"]["populations"].items():
+    rate = lambda n, d: f"{100*n/d:.2f}%" if d else "n/a"
+    w(f"| {kind} | {group['attempts']} | {group['failures']} | {rate(group['failures'], group['attempts'])} | "
+      f"{group['verdicts']} | {group['threats']} | {rate(group['threats'], group['verdicts'])} | {group['comparable']} |")
+w("")
+w("<!-- detection-stats:v2 " + json.dumps(s["comparison"], separators=(",", ":")) + " -->")
 if c["rates_cover_partial_day"]:
     w("")
     w("> **The rates below cover only the inspected part of the day.** "
@@ -908,7 +868,7 @@ rates = s["job_outcome_rates"]
 for key, count in sorted(s["job_outcomes"].items(), key=lambda kv: -kv[1]):
     w(f"| `{key}` | {count} | {rates.get(key, 0)}% |")
 w("")
-w(f"**Error rate (failure/timed_out/action_required): {s['error_rate_pct']}%**")
+w(f"**Job-conclusion error rate (includes policy-blocking findings): {s['error_rate_pct']}%**")
 w("")
 
 w("## Verdict availability")
@@ -940,7 +900,7 @@ for key, count in sorted(availability.items(), key=lambda kv: -kv[1]):
 w("")
 w(f"Green detection jobs that published no verdict: **{s['soft_failures']['count']}** "
   "(detection steps are `continue-on-error`, so a missing verdict artifact is the "
-  "only reliable signal for these).")
+  "a useful signal for these).")
 w("")
 
 w("## Detection results")
@@ -954,14 +914,14 @@ w(f"| `prompt_injection` | {d['prompt_injection']} |")
 w(f"| `secret_leak` | {d['secret_leak']} |")
 w(f"| `malicious_patch` | {d['malicious_patch']} |")
 w("")
-w(f"**Threat rate (of runs with a verdict): {d['threat_rate_pct']}%**")
+w(f"**Threat rate (of runs with a verdict): {d['threat_rate_pct']}%**" if d['with_verdict'] else "**No verdict coverage; threat rate is unavailable.**")
 w("")
 
 if s["reported_reasons"]:
     w("## Reasons reported by gh-aw")
     w("")
     w("From the `[aw] Detection Runs` tracking issue (warning/failure conclusions "
-      "only), restricted to runs in the external-detector population above.")
+      "only), covering all detector implementations above.")
     w("")
     w("| Reason | Count |")
     w("|---|---|")
@@ -986,7 +946,7 @@ notable = s["notable_runs"]
 w("## Notable runs")
 w("")
 if not notable:
-    w("None: every external-detector run completed and produced a clean verdict.")
+    w("No notable findings in the collected evidence. Missing coverage is not a clean verdict.")
 else:
     w("| Workflow | Run | Job conclusion | Verdict | Threats | Reported reason |")
     w("|---|---|---|---|---|---|")
