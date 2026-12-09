@@ -797,17 +797,22 @@ The collector preserves bounded requests, time-window bisection above GitHub's
 Provide `GH_AW_GITHUB_MCP_SERVER_TOKEN` or `GH_AW_GITHUB_TOKEN` with read access
 and sufficient quota for the target repository; it falls back to `GITHUB_TOKEN`.
 The target token never enters the agent job. Artifacts contain `stats.json` and
-`summary.md`; reports copy a versioned `detection-stats:v2` comparison marker.
+`summary.md`. Triage uses each report's visible `Collected by` link to validate
+the source workflow run, then reads versioned comparison data from its `stats.json`
+artifact. HTML comments and model-reproduced counts are not used.
 The old external-only cache history is not reused.
 
 [`detection-stats-triage`](.github/workflows/detection-stats-triage.md) runs after a
 successful daily stats workflow, daily at 08:00 UTC as a fallback, or manually.
 Its isolated host job performs the comparison and issue lifecycle deterministically;
-the read-only agent summarizes what happened:
+the read-only agent summarizes what happened in Actions. Both stats workflows
+set `noop.report-as-issue: false` so routine no-ops do not post to `[aw] No-Op Runs`.
+The triage rules are:
 
 - Compare each implementation separately to pooled counts from up to seven prior
   comparable reported dates for the same target repository. Repeated dates use
-  the newest report. Legacy reports are never a comparison baseline.
+  the newest report. Only v2 artifacts form a comparison baseline. At most 30 prior reported dates
+  are inspected, matching artifact retention.
 - Assign the latest report to **@davidslater** when either its tooling-failure
   rate or threat rate rises by **at least 5 percentage points absolute**.
   Each sample must have **at least 100 observations** (completed attempts for
@@ -815,11 +820,12 @@ the read-only agent summarizes what happened:
 - Keep the latest report open. Close superseded reports and same-day duplicates
   unless assigned to **@davidslater**, rechecking assignment immediately before
   closing. Never remove assignments. Closed issues remain available as history.
-- Missing or invalid current comparison data leaves that repository unchanged.
+- Missing or invalid current artifacts fail triage before changing that repository.
+  Expired, missing or invalid baseline artifacts are noted and excluded.
   Incomplete/low-volume data produces an insufficient-comparison note, not an
   alert. Assignment failure stops cleanup; repeated runs are idempotent.
 
-The triage job uses this repository's built-in token with `issues: write`, checks
+The triage job uses this repository's built-in token with `issues: write` and `actions: read`, checks
 out trusted `main`, and accepts only `github-actions[bot]` reports with the expected
 title and label. It never executes code or instructions from report bodies.
 To preview current issue actions without changing anything:

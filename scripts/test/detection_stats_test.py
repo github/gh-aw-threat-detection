@@ -3,10 +3,14 @@
 import base64
 import copy
 import importlib.util
+import io
 import json
+import subprocess
 import sys
 import unittest
+import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
@@ -17,6 +21,10 @@ triage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(triage)
 
 
+REPORT_REPO = "github/gh-aw-threat-detection"
+ARTIFACTS = {}
+
+
 def issue(number, date, failures=0, threats=0, size=100, *, assigned=False,
           complete=True, repo="github/gh-aw", legacy=False):
     empty = {"attempts": 0, "failures": 0, "verdicts": 0, "threats": 0, "comparable": True}
@@ -24,18 +32,35 @@ def issue(number, date, failures=0, threats=0, size=100, *, assigned=False,
     populations["bundled_js"] = {"attempts": size, "failures": failures,
         "verdicts": size, "threats": threats, "comparable": complete}
     data = {"schema_version": 2, "repository": repo, "date": date, "populations": populations}
-    return {"number": number, "title": f"[detection-stats] Detection stats for {repo} - {date}",
-            "body": "Old report" if legacy else "<!-- detection-stats:v2 " + json.dumps(data) + " -->",
+    ARTIFACTS[number] = None if legacy else {"schema_version": 2, "repository": repo, "date": date, "comparison": data}
+    return {"number": number, "created_at": date + "T02:00:00Z", "title": f"[detection-stats] Detection stats for {repo} - {date}",
+            "body": "Old report" if legacy else f"Collected by: [https://github.com/{REPORT_REPO}/actions/runs/{number}](https://github.com/{REPORT_REPO}/actions/runs/{number})",
             "labels": [{"name": "detection-stats"}], "user": {"login": "github-actions[bot]"},
             "assignees": [{"login": "davidslater"}] if assigned else [], "state": "open"}
 
 
+def loaded(issue):
+    item = triage.report(issue, REPORT_REPO)
+    if ARTIFACTS.get(item["run_id"]):
+        item["data"] = triage.comparison(ARTIFACTS[item["run_id"]], item["repository"], item["date"])
+    return item
+
+
 class FakeGitHub:
+    repository = REPORT_REPO
+
     def __init__(self, issues, protect_on_read=(), fail_assignment=False):
         self.items = {i["number"]: copy.deepcopy(i) for i in issues}
         self.protect_on_read = protect_on_read
         self.fail_assignment = fail_assignment
         self.mutations = []
+
+    def load_report(self, item):
+        stats = ARTIFACTS.get(item["run_id"])
+        if not stats:
+            raise triage.ArtifactUnavailable("Missing artifact")
+        item["data"] = triage.comparison(stats, item["repository"], item["date"])
+        return item
 
     def issues(self):
         return copy.deepcopy(list(self.items.values()))
@@ -56,7 +81,102 @@ class FakeGitHub:
         return copy.deepcopy(item)
 
 
+class ArtifactGitHub(triage.GitHub):
+    """Exercise the production loader, including pagination and ZIP parsing."""
+    def __init__(self, stats, *, extra_page=False):
+        super().__init__(REPORT_REPO)
+        self.run = {"id": 1, "path": triage.WORKFLOW_PATH, "repository": {"full_name": REPORT_REPO},
+                    "head_branch": "main", "status": "completed", "conclusion": "success", "event": "schedule"}
+        self.artifact = {"id": 101, "name": "detection-stats-1", "created_at": "2026-12-01T01:00:00Z",
+                         "expired": False, "size_in_bytes": 1000}
+        self.stats = stats
+        self.extra_page = extra_page
+        self.calls = []
+        self.downloaded = []
+
+    def api(self, path, method="GET", data=None):
+        self.calls.append(path)
+        if path == "actions/runs/1":
+            return self.run
+        if path.startswith("actions/runs/1/artifacts?"):
+            filler = [dict(self.artifact, id=n, name=f"logs-{n}") for n in range(100)]
+            items = filler if self.extra_page and path.endswith("page=1") else [self.artifact]
+            return {"total_count": 101 if self.extra_page else 1, "artifacts": items}
+        raise AssertionError(path)
+
+    def archive(self, artifact_id):
+        self.downloaded.append(artifact_id)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("stats.json", json.dumps(self.stats))
+            archive.writestr("../../ignored.txt", "not extracted")
+        return buffer.getvalue()
+
+
 class StatsTests(unittest.TestCase):
+    def test_expired_baseline_evidence_is_distinct_from_api_outage(self):
+        api = triage.GitHub(REPORT_REPO)
+        with patch.object(triage.subprocess, "run", side_effect=subprocess.CalledProcessError(
+                1, ["gh"], stderr="gh: Not Found (HTTP 404)")):
+            with self.assertRaises(triage.ArtifactUnavailable):
+                api.api("actions/runs/1")
+        with patch.object(triage.subprocess, "run", side_effect=subprocess.CalledProcessError(
+                1, ["gh"], stderr=b"gh: Artifact expired (HTTP 410)")):
+            with self.assertRaises(triage.ArtifactUnavailable):
+                api.archive(1)
+        with patch.object(triage.subprocess, "run", side_effect=subprocess.CalledProcessError(
+                1, ["gh"], stderr="network unavailable")):
+            with self.assertRaises(RuntimeError):
+                api.api("actions/runs/1")
+
+    def test_artifact_handoff_survives_removed_html_comments(self):
+        published = issue(1, "2026-12-01", failures=5)
+        self.assertNotIn("<!--", published["body"])
+        item = triage.report(published, REPORT_REPO)
+        api = ArtifactGitHub(ARTIFACTS[1], extra_page=True)
+        api.load_report(item)
+        self.assertEqual(item["data"]["populations"]["bundled_js"]["failures"], 5)
+        self.assertEqual(api.downloaded, [101])
+        self.assertTrue(api.calls[-1].endswith("page=2"))
+        published["body"] = f"Collected by: https://github.com/{REPORT_REPO}/actions/runs/1"
+        self.assertEqual(triage.report(published, REPORT_REPO)["run_id"], 1)
+
+    def test_run_identity_and_artifact_identity_are_checked(self):
+        item = triage.report(issue(1, "2026-12-01"), REPORT_REPO)
+        for field, value in (("path", ".github/workflows/other.yml"), ("id", 2),
+                             ("head_branch", "untrusted"), ("conclusion", "failure"),
+                             ("event", "pull_request"), ("repository", {"full_name": "other/repo"})):
+            with self.subTest(field=field):
+                api = ArtifactGitHub(ARTIFACTS[1])
+                api.run[field] = value
+                with self.assertRaises(triage.ArtifactUnavailable):
+                    api.load_report(item)
+                self.assertEqual(api.downloaded, [])
+        for field, value in (("expired", True), ("name", "unrelated"),
+                             ("size_in_bytes", triage.MAX_ARCHIVE_BYTES + 1),
+                             ("created_at", "2026-12-01T03:00:00Z")):
+            with self.subTest(field=field):
+                api = ArtifactGitHub(ARTIFACTS[1])
+                api.artifact[field] = value
+                with self.assertRaises(triage.ArtifactUnavailable):
+                    api.load_report(item)
+                self.assertEqual(api.downloaded, [])
+        for field, value in (("date", "2026-12-02"), ("repository", "other/repo"), ("schema_version", 1)):
+            api = ArtifactGitHub(dict(ARTIFACTS[1], **{field: value}))
+            with self.assertRaises(triage.ArtifactUnavailable):
+                api.load_report(item)
+
+    def test_ambiguous_and_cross_repository_source_links_are_refused(self):
+        published = issue(1, "2026-12-01")
+        published["body"] = "Collected by: https://github.com/other/repo/actions/runs/1"
+        self.assertIsNone(triage.report(published, REPORT_REPO)["run_id"])
+        published["body"] = "\n".join(f"Collected by: https://github.com/{REPORT_REPO}/actions/runs/{n}" for n in (1, 2))
+        self.assertIsNone(triage.report(published, REPORT_REPO)["run_id"])
+        with self.assertRaises(triage.ArtifactUnavailable):
+            triage.read_stats_archive(b"not a zip")
+        with self.assertRaises(triage.ArtifactUnavailable):
+            triage.comparison({}, "github/gh-aw", "2026-12-01")
+
     def test_recipe_signals_are_positive_and_job_scoped(self):
         def recipe(text):
             return classify({"encoding": "base64", "content": base64.b64encode(text.encode()).decode()})
@@ -89,32 +209,32 @@ class StatsTests(unittest.TestCase):
         self.assertFalse(enrich(stats)["comparison"]["populations"]["bundled_js"]["comparable"])
 
     def test_exact_absolute_threshold_and_minimum(self):
-        baseline = triage.report(issue(1, "2026-12-01", failures=60, threats=20))
-        current = triage.report(issue(2, "2026-12-02", failures=65, threats=24))
+        baseline = loaded(issue(1, "2026-12-01", failures=60, threats=20))
+        current = loaded(issue(2, "2026-12-02", failures=65, threats=24))
         findings, _ = triage.regressions(current, [baseline])
         self.assertEqual(len(findings), 1)  # +5pp qualifies without doubling; +20% relative does not
-        current = triage.report(issue(2, "2026-12-02", failures=20, size=99))
+        current = loaded(issue(2, "2026-12-02", failures=20, size=99))
         self.assertEqual(triage.regressions(current, [baseline])[0], [])
-        current = triage.report(issue(2, "2026-12-02", threats=25))
+        current = loaded(issue(2, "2026-12-02", threats=25))
         self.assertEqual(len(triage.regressions(current, [baseline])[0]), 1)
 
     def test_baseline_is_pooled_unique_prior_dates(self):
-        old = triage.report(issue(1, "2026-12-01", threats=90))
-        rerun = triage.report(issue(2, "2026-12-01", threats=0))
-        large = triage.report(issue(3, "2026-12-02", threats=0, size=1000))
-        current = triage.report(issue(4, "2026-12-03", threats=5))
-        future = triage.report(issue(5, "2026-12-04", threats=100))
+        old = loaded(issue(1, "2026-12-01", threats=90))
+        rerun = loaded(issue(2, "2026-12-01", threats=0))
+        large = loaded(issue(3, "2026-12-02", threats=0, size=1000))
+        current = loaded(issue(4, "2026-12-03", threats=5))
+        future = loaded(issue(5, "2026-12-04", threats=100))
         findings, _ = triage.regressions(current, [old, rerun, large, future, current])
         self.assertEqual(len(findings), 1)
         self.assertIn("0/1100", findings[0])
 
     def test_partial_and_legacy_data_do_not_form_baselines(self):
-        current = triage.report(issue(3, "2026-12-03", failures=20))
-        history = [triage.report(issue(1, "2026-12-01", complete=False)),
-                   triage.report(issue(2, "2026-12-02", legacy=True))]
+        current = loaded(issue(3, "2026-12-03", failures=20))
+        history = [loaded(issue(1, "2026-12-01", complete=False)),
+                   loaded(issue(2, "2026-12-02", legacy=True))]
         self.assertEqual(triage.regressions(current, history)[0], [])
         current["data"]["populations"]["bundled_js"]["comparable"] = False
-        self.assertEqual(triage.regressions(current, [triage.report(issue(0, "2026-11-30"))])[0], [])
+        self.assertEqual(triage.regressions(current, [loaded(issue(0, "2026-11-30"))])[0], [])
 
     def test_assignment_precedes_cleanup_and_assigned_history_is_preserved(self):
         api = FakeGitHub([issue(1, "2026-12-01"), issue(2, "2026-12-02", assigned=True),
@@ -155,7 +275,8 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(api.items[9]["state"], "open")
         api.items[10] = issue(10, "2026-12-03")
         api.items[10]["body"] = "invalid marker"
-        triage.triage(api, apply=True)
+        with self.assertRaises(triage.ArtifactUnavailable):
+            triage.triage(api, apply=True)
         self.assertEqual(api.items[3]["state"], "open")
 
 

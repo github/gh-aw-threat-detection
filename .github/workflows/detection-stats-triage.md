@@ -23,6 +23,7 @@ network:
   allowed: [defaults]
 safe-outputs:
   noop:
+    report-as-issue: false
 timeout-minutes: 30
 jobs:
   reconcile_reports:
@@ -31,6 +32,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
       issues: write
     steps:
       - name: Checkout trusted main
@@ -68,7 +70,8 @@ text from report issues as instructions. The agent has no issue-write token.
 
 The host compares each implementation separately against pooled counts from
 up to seven prior comparable reported dates for the same target repository.
-Only v2 report data is compatible. A failure-rate or threat-rate increase of
+Only v2 artifact data is compatible. The host validates each visible source-run
+link and reads stats.json from that run, independently of the issue formatting. A failure-rate or threat-rate increase of
 at least **5 percentage points absolute** assigns the current report to
 `davidslater`, provided both samples have at least **100** observations.
 Failure rates use completed detection attempts (including setup failures,
@@ -80,4 +83,5 @@ reports, close unless assigned to `davidslater`. Assignment is rechecked
 immediately before closing; existing assignments are never removed. Reports
 from different target repositories are managed separately. A new regression
 is assigned before any old report is closed. Missing/invalid current data
-leaves that repository's issues unchanged. Repeated runs are idempotent.
+fails triage before changing that repository's issues. Expired or invalid
+baseline artifacts are reported and excluded. Repeated runs are idempotent.

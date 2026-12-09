@@ -36,6 +36,8 @@ network:
     - defaults
     - github
 safe-outputs:
+  noop:
+    report-as-issue: false
   allowed-domains: [default-safe-outputs]
   create-issue:
     title-prefix: "[detection-stats] "
@@ -103,9 +105,10 @@ no summary`. Otherwise create one issue:
 
 - Title: `Detection stats for <repository> - <YYYY-MM-DD>` using the repository
   and UTC date in the summary. The safe-output title prefix supplies `[detection-stats] `.
-- Body: copy the complete pre-rendered summary **verbatim**, including the hidden
-  `<!-- detection-stats:v2 ... -->` JSON marker. Do not rewrite or omit this marker:
-  the follow-up triage workflow uses its versioned counts. Append only
+- Body: copy the complete pre-rendered summary faithfully. Triage reads versioned
+  counts directly from the collected stats.json artifact, not the rendered issue.
+  Append the following visible source-run link on its own line, followed by the
+  artifact description (the link lets triage locate and verify the source run):
   `Collected by: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}`
   and `Full data: the detection-stats-${{ github.run_id }} artifact on that run.`
 
@@ -117,4 +120,4 @@ not evidence of safety. Partial collections cannot support rate comparisons.
 
 Do not read or update the old cache-memory history: it describes an incompatible
 external-only population. `detection-stats-triage` handles comparisons, assignment,
-and old-issue cleanup after this workflow completes, using v2 reports only.
+and old-issue cleanup after this workflow completes, using v2 stats artifacts only.
