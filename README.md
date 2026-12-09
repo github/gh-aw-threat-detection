@@ -753,9 +753,9 @@ pinned lock. Use replay with `detector_source=release` and an explicit
 
 ### Keeping the Compiled Locks Current
 
-Daily stats is the only retained agentic workflow. Its lock is generated with
+Daily stats and stats triage are the retained agentic workflows. Their locks are generated with
 gh-aw `v1.4.8`, including that release's bundled JavaScript detector. Regenerate
-it from `detection-stats-daily.md` when upgrading gh-aw; changing setup-action
+them from `detection-stats-daily.md` and `detection-stats-triage.md` when upgrading gh-aw; changing setup-action
 versions alone leaves an old generated job paired with a newer runtime.
 
 The [workflow-version skill](skills/update-workflow-versions/SKILL.md) documents
@@ -771,40 +771,65 @@ and [Replay workflow](#replay-workflow).
 ### Detection Statistics Workflow
 
 > [!WARNING]
-> The daily workflow is retained, but its collector still measures the legacy
-> external-binary population. It does not measure the bundled JS detector and
-> can misclassify skipped jobs after the migration. Do not interpret its 0%
-> figures as current gh-aw detector health. See the [analysis migration plan](DEPRECATION.md).
+The daily [`detection-stats-daily`](.github/workflows/detection-stats-daily.md)
+workflow reports on **bundled JavaScript, legacy binary, inline and unknown**
+detector implementations in `github/gh-aw`. A manual dispatch can select another
+repository or prior UTC date. An isolated deterministic collector reads GitHub's
+paginated runs, jobs, compiled recipes and verdict artifacts, then the agent
+publishes the pre-rendered summary as a `detection-stats` issue.
 
-`.github/workflows/detection-stats-daily.md` (compiled to `detection-stats-daily.lock.yml`) is a daily agentic workflow that reports **error rates and detection results** for the `detection` jobs of another repository's agentic workflow runs — by default `github/gh-aw` — restricted to the runs that use the external `threat-detect` binary this repository ships.
+Classification uses the compiled detection job at the run's `head_sha`, cached
+per workflow path/revision. An explicit legacy install step is positive evidence;
+missing steps, inaccessible recipes and ambiguous versions remain unknown.
+`pull_request_target` source is not inferred from its head SHA. There is no
+date-based default or inference across different workflow revisions.
 
-It runs on a daily schedule and can be dispatched for any prior UTC date:
+Job outcomes cover every implementation. Separate comparison populations use
+completed detection attempts, including setup failures, excluding cancellations,
+job skips and confirmed no-output guard skips. A green job with no verdict or a
+malformed verdict is a tooling failure; a valid threat finding is not. Threat
+rates use parsed verdicts, and zero verdicts means **no coverage**, not a clean day.
+Download/API errors, expired artifacts, partial collection, unfinished jobs and
+unknown active implementations disable automated rate comparisons.
 
-| Input | Default | Purpose |
-|-------|---------|---------|
-| `date` | yesterday | UTC day to analyse, `YYYY-MM-DD`. Backfill is bounded by the target repository's artifact retention: verdicts for expired artifacts are reported as `expired`. |
-| `target_repo` | `github/gh-aw` | Repository to analyse, `owner/repo`. |
-| `fetch_results` | `true` | Set to `false` for a cheap outcome-only scan that skips artifact downloads. |
-| `max_requests` | `3000` | API request budget for the collector. |
+The collector preserves bounded requests, time-window bisection above GitHub's
+1000-run limit, pagination, retry/backoff, and explicit uninspected-run counts.
+Provide `GH_AW_GITHUB_MCP_SERVER_TOKEN` or `GH_AW_GITHUB_TOKEN` with read access
+and sufficient quota for the target repository; it falls back to `GITHUB_TOKEN`.
+The target token never enters the agent job. Artifacts contain `stats.json` and
+`summary.md`; reports copy a versioned `detection-stats:v2` comparison marker.
+The old external-only cache history is not reused.
 
-**Data collection is deterministic, not agentic.** A dedicated `collect_detection_stats` job runs [`scripts/collect-detection-stats.sh`](scripts/collect-detection-stats.sh) before the agent and uploads a `detection-stats-<run id>` artifact; the agent only reads the pre-rendered digest and files the report issue. Keeping collection out of the agent is what makes the volume tractable — and it keeps the token that reads the target repository out of the agent job entirely.
+[`detection-stats-triage`](.github/workflows/detection-stats-triage.md) runs after a
+successful daily stats workflow, daily at 08:00 UTC as a fallback, or manually.
+Its isolated host job performs the comparison and issue lifecycle deterministically;
+the read-only agent summarizes what happened:
 
-What the collector records per run:
+- Compare each implementation separately to pooled counts from up to seven prior
+  comparable reported dates for the same target repository. Repeated dates use
+  the newest report. Legacy reports are never a comparison baseline.
+- Assign the latest report to **@davidslater** when either its tooling-failure
+  rate or threat rate rises by **at least 5 percentage points absolute**.
+  Each sample must have **at least 100 observations** (completed attempts for
+  failures, parsed verdicts for threats). No relative-doubling requirement.
+- Keep the latest report open. Close superseded reports and same-day duplicates
+  unless assigned to **@davidslater**, rechecking assignment immediately before
+  closing. Never remove assignments. Closed issues remain available as history.
+- Missing or invalid current comparison data leaves that repository unchanged.
+  Incomplete/low-volume data produces an insufficient-comparison note, not an
+  alert. Assignment failure stops cleanup; repeated runs are idempotent.
 
-- whether the run had a `detection` job at all, and which detector it used. The `Install threat-detect binary` marker step is only observable on a job that got far enough to reach it — a skipped job reports no steps at all, and a cancelled or setup-failed one reports a truncated list — so classifying per run would drop exactly the failures this report exists to measure into the "built-in" bucket and out of every rate. The evidence is therefore rolled up per **workflow**: if any run of a workflow showed the marker that day, all of its detection jobs count as external. Anything still unresolved is reported as `indeterminate_detector_runs`, never as built-in;
-- the detection job's `status`/`conclusion` (`success`, `failure`, `cancelled`, `skipped`, `timed_out`, `action_required`, or still `in_progress`) and the names of any failed steps;
-- whether the job published a `detection_result.json` artifact and, if so, the `prompt_injection` / `secret_leak` / `malicious_patch` verdict. The published result deliberately carries `reasons: []`, so explanations are not available here — use the [replay workflow](#replay-workflow) when you need them. Any `warnings` the detector recorded *are* present in the published result, since they are detector-authored (see [Warnings vs reasons](#warnings-vs-reasons));
-- the `conclusion`/`reason` pairs (`threat_detected`, `agent_failure`, `parse_error`) that gh-aw itself posts to its `[aw] Detection Runs` tracking issue.
+The triage job uses this repository's built-in token with `issues: write`, checks
+out trusted `main`, and accepts only `github-actions[bot]` reports with the expected
+title and label. It never executes code or instructions from report bodies.
+To preview current issue actions without changing anything:
 
-A **green** detection job that published no verdict artifact is counted separately as a soft failure: gh-aw marks detection steps `continue-on-error`, so the Actions runner rewrites their `conclusion` to `success` and step conclusions cannot reveal these.
+```bash
+python3 scripts/triage-detection-stats.py --repo github/gh-aw-threat-detection --output /tmp/stats-triage.md
+```
 
-**Pagination.** Runs are enumerated with a server-side `created=<from>..<to>` filter. The Actions API refuses to page past 1000 results per query, so a window holding more than that is recursively bisected on time until every slice fits; results are merged and de-duplicated by run id. Non-agentic runs are then dropped for free, because the run listing already carries `path` and only `*.lock.yml` runs can have a detection job.
-
-**Rate limits.** Every request goes through one helper that runs strictly serially (concurrency is what triggers GitHub's secondary limits), pauses between requests, sleeps until `x-ratelimit-reset` (or honours `retry-after`) on a 403/429 with no quota left, backs off exponentially on 5xx, and proactively pauses when the remaining primary quota drops below a floor. A request budget and a wall-clock deadline bound the whole run; when either is hit the collector **degrades gracefully** — it records a truncation note, marks `collection.complete: false`, and still emits a report rather than failing. Runs it never reached are still counted, as `runs_not_inspected`, so the shortfall stays visible instead of quietly shrinking the population every rate is computed over. Because collection works forward through the day, the inspected subset is the earlier part of it, so `collection.rates_cover_partial_day` marks the rates as a partial-day sample rather than a lower bound. Phases run cheapest-first, so a squeeze costs the most expensive data (verdicts) last.
-
-Give the workflow a token with a generous quota. It prefers `GH_AW_GITHUB_MCP_SERVER_TOKEN`, then `GH_AW_GITHUB_TOKEN`, then `GITHUB_TOKEN`; the built-in `GITHUB_TOKEN` is limited to 1,000 requests/hour and will truncate on a busy day.
-
-The collector is exercised offline by `scripts/test/collect-detection-stats-test.sh` (`make test-scripts`), which stubs the GitHub API and asserts window bisection, retry/backoff, multi-page jobs and artifacts listings, detector classification (including skipped and in-progress jobs), verdict classification and graceful truncation.
+`make test-scripts` covers the collector's paginated API fixtures, classification,
+comparison thresholds, insufficient coverage, assignment protection and cleanup.
 
 ### Build
 

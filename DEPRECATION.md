@@ -56,10 +56,11 @@ their definitions and corresponding agentic sources/locks have now been removed.
 Historical definitions remain available in Git history. Removing workflow files
 does not delete existing release assets.
 
-Daily stats is the only remaining agentic lock and is recompiled with gh-aw
-`v1.4.8`. Its own execution now uses gh-aw's bundled JS detection. This runtime
-upgrade does not migrate the collector's external-only reporting population;
-the limitation below still applies.
+Daily stats and daily stats triage are compiled with gh-aw `v1.4.8`, using
+bundled JS detection. The v2 collector separates bundled JS, legacy binary,
+inline and unknown populations. Triage assigns significant regressions to
+@davidslater and closes superseded reports unless assigned to them. See the
+[statistics workflow documentation](README.md#detection-statistics-workflow).
 
 ## Useful ongoing work
 
@@ -97,7 +98,7 @@ issue digests, 10 parity reports, and the four individual trackers below.
 | [#1458: conditional boundaries and placeholder provenance](https://github.com/github/gh-aw-threat-detection/issues/1458) | Keep. Contains two deterministic synthetic reproductions against v0.5.3. Check the JS port for the same behavior and carry applicable regressions upstream; do not assume migration fixed them. |
 | [#962: host-side structural-eligibility follow-ups](https://github.com/github/gh-aw-threat-detection/issues/962) | Keep as a research reference. Reassess evidence staging, incomplete-input policy, and comment-memory/patch staging in current gh-aw. Its binary-release and version-selection advice is historical. |
 | [#1344: workflow version drift](https://github.com/github/gh-aw-threat-detection/issues/1344) | Retire the all-lock upgrade task. Any upgrade needed by retained analysis automation should be scoped to that workflow. |
-| Issues labelled `detection-stats` | Preserve as historical observations. Reports spanning the migration need a caveat; their population and rates do not represent current JS detection. |
+| Issues labelled `detection-stats` | Retain the latest report and reports assigned to @davidslater. Close superseded unassigned reports; they remain available as historical observations. Legacy external-only reports are not a v2 comparison baseline. |
 | Issues labelled `gh-aw-parity` | Close as obsolete after checking for unique reproducers. Upstream changes no longer require matching Go changes here. |
 | Issues labelled `gh-aw-issue-digest` | Preserve unique evidence or upstream links, then close redundant digests. For example, [#1552](https://github.com/github/gh-aw-threat-detection/issues/1552) points to the upstream ARC/DinD failure [gh-aw#85670](https://github.com/github/gh-aw/issues/85670). |
 | [#1481: Detection Runs](https://github.com/github/gh-aw-threat-detection/issues/1481) | Close the old tracker, retaining its contents as operational history. Analysis automation may create a new tracker if needed. |
@@ -109,14 +110,12 @@ Useful upstream references surfaced by the digests include
 These are candidates for analysis and regression tracking, not a new Go parity
 backlog. Keep upstream as the implementation tracker.
 
-The legacy stats collector identifies the external binary by the `Install
-threat-detect binary` step and assumes unresolved modern workflows use that
-binary. After the JS migration, it labels executed JS jobs as built-in and
-excludes them, while skipped jobs can inflate the external population. For
+The pre-v2 stats collector identified the external binary by the `Install
+threat-detect binary` step and assumed unresolved modern workflows used that
+binary. After the JS migration, it labelled executed JS jobs as built-in and
+excluded them, while skipped jobs could inflate the external population. For
 example, [the December 7 report](https://github.com/github/gh-aw-threat-detection/issues/1550)
 counts 965 skipped external jobs, excludes 1,728 built-in jobs, and has no
-verdicts. Its 0% figures are not evidence of current detector health. Migration
-work must also recognize intentional no-output skips and avoid comparing the
-new population directly with the old external-only history.
-Until that migration lands, the retained reporting workflow explicitly warns
-about these limitations in every issue and calls out missing verdict coverage.
+verdicts. Its 0% figures are not evidence of current detector health. The v2 collector recognizes intentional no-output skips and never compares the
+new populations with that external-only history. Old reports remain historical
+evidence and retain their original caveats.

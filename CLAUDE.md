@@ -158,8 +158,8 @@ The `latest` (non-prerelease) GitHub release and "Latest" badge **only move on e
 
 ## Retained Workflow Compilation
 
-Daily stats is the only retained agentic workflow source and lock. It is compiled
-with gh-aw `v1.4.8`, which uses bundled JavaScript detection. Recompile its `.md`
+Daily stats and stats triage are the retained agentic sources and locks. They are compiled
+with gh-aw `v1.4.8`, which uses bundled JavaScript detection. Recompile each `.md`
 source when changing it or upgrading the gh-aw runtime; do not update setup-action
 references independently of the generated job. See
 [`skills/update-workflow-versions/SKILL.md`](skills/update-workflow-versions/SKILL.md).
@@ -173,19 +173,24 @@ workflow definitions remain available in Git history.
 
 ## Detection Statistics Workflow
 
-`.github/workflows/detection-stats-daily.{md,lock.yml}` — daily (and dispatchable for any prior UTC `date`) statistics on detection-job error rates and detection results in `github/gh-aw`, restricted to runs using this repo's external detector.
+`detection-stats-daily` collects all detector implementations and publishes a
+versioned daily issue. `detection-stats-triage` runs after it (with daily/manual
+fallbacks), compares v2 reports, assigns regressions and retires old issues.
+See [README statistics documentation](README.md#detection-statistics-workflow).
 
-**Collection is deterministic, not agentic.** A dedicated `collect_detection_stats` job runs `scripts/collect-detection-stats.sh` and uploads a `detection-stats-<run id>` artifact; the agent job downloads it and only reads the pre-rendered `summary.md`. Never move that work into the agent — it would be slow, incomplete, and would burn the API budget. The collector's token also stays out of the agent job.
+Collection and issue reconciliation are deterministic host jobs. Keep their tokens
+out of the agent job. Preserve pagination, time-window bisection, bounded requests,
+backoff and explicit partial-data reporting. Classification uses compiled recipes
+at each run revision, never a default based on date or another revision of the
+same workflow. Unknown implementations remain visible. Confirmed no-output skips
+are not missing verdicts, and threat findings are not tooling failures.
 
-Key mechanics to preserve when editing:
-
-- External-detector runs are identified by a `detection`-job step named `Install threat-detect binary`, **rolled up per workflow `path`**: skipped jobs expose no steps and cancelled/setup-failed ones expose a truncated list, so per-run classification would push exactly the failures being measured into the built-in bucket and out of every rate. If any run of a workflow shows the marker that day, all its detection jobs are external; unresolved ones are `indeterminate`, never built-in. Agentic runs are identified for free by `run.path` ending in `.lock.yml`.
-- The `/jobs` and `/artifacts` listings are paginated on `total_count`. Assuming one page would report a matrix-heavy run's detection job (or a verdict artifact) as absent, which the report would then count as a detector reliability problem.
-- Verdicts come from the `detection` artifact (`detection_result.json`). A **green** detection job with no artifact is a soft failure — detection steps are `continue-on-error`, so step conclusions are rewritten to `success` and cannot show this.
-- Reasons (`threat_detected`, `agent_failure`, `parse_error`) are harvested from gh-aw's `[aw] Detection Runs` tracking issue, which it only comments on for `warning`/`failure` conclusions.
-- The Actions run listing caps at 1000 results per query, so the day window is recursively bisected on time. Requests are serial with rate-limit/reset backoff, under a request budget and wall-clock deadline; exceeding either records a truncation note and still reports. Uninspected runs are recorded as `not_inspected` rather than dropped, and because collection works forward through the day the rates are flagged (`rates_cover_partial_day`) as a partial-day sample, not a lower bound.
-
-Covered offline by `scripts/test/collect-detection-stats-test.sh` (`make test-scripts`), which stubs the GitHub API.
+Compare compatible populations only: at least 100 current and baseline observations,
+and an absolute increase of 5 percentage points in failure or threat rate. Baselines
+pool up to seven earlier comparable report dates. Preserve the exact v2 marker in
+published summaries; do not reuse old cache-memory history. Never close a report
+assigned to davidslater; recheck before mutation and assign regressions before
+cleanup. Retain the latest issue. Test with `make test-scripts`.
 
 ## Coding Guidance
 

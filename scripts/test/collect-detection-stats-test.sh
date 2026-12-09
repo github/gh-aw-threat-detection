@@ -33,6 +33,7 @@ cat >"${work}/stub_api.py" <<'PY'
 """Minimal stub of the GitHub REST API surface the collector uses."""
 
 import io
+import base64
 import json
 import re
 import sys
@@ -41,12 +42,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 TOTAL_RUNS = 1400  # > 1000, so the collector must bisect the day window.
-# A small "residual" workflow whose only detection jobs on the day are failed
-# setup-stage jobs — no marker step, no successful conclusion. It anchors two
-# properties: (a) a failed job is not conclusive built-in evidence, so the
-# workflow must not be classified as built-in; (b) with no evidence either
-# way, the classifier defaults it to `external` post-cutover and `unknown`
-# pre-cutover.
+# A workflow with only early setup failures and an unrecognized recipe must
+# remain unknown, regardless of the date or other workflows' implementations.
 RESIDUAL_RUN_IDS = tuple(range(TOTAL_RUNS + 1, TOTAL_RUNS + 11))
 RESIDUAL_WF_PATH = ".github/workflows/wf-residual.lock.yml"
 RESIDUAL_WF_NAME = "Workflow residual"
@@ -75,6 +72,7 @@ def make_run(i):
         "html_url": f"https://github.com/github/gh-aw/actions/runs/{i}",
         "run_attempt": 1,
         "head_branch": "main",
+        "head_sha": ("b" if i == 14 else "a") * 40,
     }
 
 
@@ -102,7 +100,7 @@ def detection_job(run_id):
         # Every residual run failed during Setup Scripts before the install
         # step could run. No marker, no successful conclusion, no other
         # workflow-scope evidence — the classifier must not read this as
-        # built-in evidence and must fall through to the residual rule.
+        # evidence of inline detection; the unreadable/unknown recipe stays unknown.
         return {
             "id": 900000 + run_id,
             "name": "detection",
@@ -138,11 +136,13 @@ def detection_job(run_id):
     elif status == "in_progress" or conclusion == "cancelled":
         pass  # only the first step is visible
     else:
-        if external:
+        if external and run_id % 4 != 2:
             steps.append({"name": "Install threat-detect binary", "conclusion": "success"})
         steps.append({"name": "Execute threat detection with AWF", "conclusion": "success"})
         if conclusion == "failure":
             steps.append({"name": "Conclude threat detection", "conclusion": "failure"})
+    if run_id == 8:
+        steps.append({"name": "Upload skipped detection execution evidence", "conclusion": "success"})
     return {
         "id": 900000 + run_id,
         "name": "detection",
@@ -157,6 +157,10 @@ def detection_job(run_id):
 
 def detection_artifact(run_id):
     """None -> no artifact; 'expired' -> expired; else the published verdict."""
+    if run_id == 8:
+        return None  # no-output guard skip: no verdict expected
+    if run_id == 17:
+        return {"prompt_injection": "false", "secret_leak": False, "malicious_patch": False}
     if run_id in RESIDUAL_RUN_IDS:
         return None  # failed before publishing
     bucket = run_id % 10
@@ -208,6 +212,18 @@ class Handler(BaseHTTPRequestHandler):
         if not self.injected["server_error"] and path.endswith("/artifacts"):
             self.injected["server_error"] = True
             return self._send(500, {"message": "boom"})
+
+        if "/contents/" in path:
+            filename = unquote(path.split("/contents/", 1)[1])
+            if "residual" in filename:
+                source = "jobs:\n  detection:\n    steps: []\n"
+            elif "wf1." in filename or query.get("ref") == ["b" * 40]:
+                source = "jobs:\n  detection:\n    run: node setup_threat_detection.cjs\n"
+            elif "wf2." in filename:
+                source = "jobs:\n  detection:\n    run: node detect_threats.cjs\n"
+            else:
+                source = "jobs:\n  detection:\n    run: bash install_threat_detect_binary.sh\n"
+            return self._send(200, {"encoding": "base64", "content": base64.b64encode(source.encode()).decode()})
 
         if re.fullmatch(r"/repos/[^/]+/[^/]+/actions/runs", path):
             created = unquote(query.get("created", [""])[0])
@@ -322,14 +338,10 @@ class Handler(BaseHTTPRequestHandler):
             comments = []
             for run_id, reason in (
                 (2, "agent_failure"),
-                # 22 is agentic (22 % 3 != 0) and external (22 % 4 != 1); 12
-                # would be non-agentic so its reason would rightly be filtered
-                # out of the external-scope reported_reasons.
+                # 22 is agentic and uses the bundled detector.
                 (22, "parse_error"),
                 (206, "threat_detected"),
-                # run 5 is on the built-in workflow (5 % 4 == 1), so its
-                # tracked reason must not leak into the external-detector
-                # reported_reasons counts.
+                # Include reasons from the inline workflow too.
                 (5, "agent_failure"),
             ):
                 comments.append(
@@ -414,21 +426,15 @@ def external_wf(i):
     return i % 4 != 1
 
 present = [i for i in agentic if i in residual or bucket(i) != 0]
-ext = [i for i in present if i not in residual and external_wf(i)]
-# Workflow wf1 never shows the marker but has completed detection jobs with
-# steps every day, so the symmetric built-in path rollup promotes every wf1
-# run (including its skipped / cancelled / in-progress ones with zero
-# observable steps) to `builtin`. No wf1 run should land in `unknown`.
+ext = present  # every implementation is included in aggregate counts/verdict collection
+# Workflow wf1 uses inline detection; revision b of wf2 also uses inline.
 builtin = [i for i in present if i not in residual and not external_wf(i)]
-# The residual workflow's only detection jobs failed during Setup Scripts:
-# no marker, no successful conclusion. Under the tightened built-in evidence
-# rule it must not be classified as built-in. The default TARGET_DATE is
-# 2026-08-17, which is before the GHAW_EXTERNAL_DEFAULT_DATE cutover
-# (2026-08-20), so the residual runs must land in `unknown` rather than
-# being back-labelled as external.
+# No classification evidence exists for the residual workflow.
 unknown_detector = residual
 
 def outcome(i):
+    if i in residual:
+        return "failure"
     b = bucket(i)
     if b == 2 or b == 6:
         return "failure"
@@ -443,8 +449,10 @@ def outcome(i):
 t = s["totals"]
 assert t["agentic_runs"] == len(agentic), t
 assert t["runs_without_detection_job"] == sum(1 for i in agentic if i not in residual and bucket(i) == 0), t
-assert t["external_detector_runs"] == len(ext), t
-assert t["builtin_detector_runs"] == len(builtin), t
+assert t["detector_runs"] == len(ext), t
+assert t["bundled_detector_runs"] == sum(i % 4 == 2 for i in present if i not in residual) - 1, t
+assert t["external_detector_runs"] == sum(i % 4 in (0, 3) for i in present if i not in residual), t
+assert t["inline_detector_runs"] == len(builtin) + 1, t
 assert t["indeterminate_detector_runs"] == len(unknown_detector), t
 assert t["indeterminate_detector_runs"] == len(residual), t
 assert t["runs_unknown"] == 0, t
@@ -456,17 +464,19 @@ for name in ("failure", "cancelled", "skipped", "in_progress", "success"):
     expected = sum(1 for i in ext if outcome(i) == name)
     assert outcomes.get(name) == expected, (name, outcomes.get(name), expected)
 # Skipped and in-progress detection jobs expose no marker step; they must still
-# land in the external population rather than being silently reclassified.
+# remain in their revision-specific populations rather than being dropped.
 assert outcomes["skipped"] > 0 and outcomes["in_progress"] > 0, outcomes
 
-expected_rate = round(outcomes["failure"] * 10000 / t["external_detector_runs"]) / 100
+expected_rate = round(outcomes["failure"] * 10000 / t["detector_runs"]) / 100
 assert abs(s["error_rate_pct"] - expected_rate) < 0.02, (s["error_rate_pct"], expected_rate)
 
-# Verdicts are fetched only for completed, non-skipped external detection jobs.
-targets = [i for i in ext if outcome(i) not in ("skipped", "in_progress")]
+# Verdicts are fetched for all completed, non-skipped detection implementations.
+targets = [i for i in ext if i != 8 and outcome(i) not in ("skipped", "in_progress")]
 
 def verdict_state(i):
-    if bucket(i) == 6:
+    if i == 17:
+        return "malformed"
+    if i in residual or bucket(i) == 6:
         return "absent"  # failed before publishing
     if i % 100 == 7:
         return "expired"
@@ -486,7 +496,7 @@ assert av.get("absent") == expect_absent, (av, expect_absent)
 # `not_fetched` (which is reserved for eligible targets the collector
 # didn't reach — e.g. budget exhausted). In the happy-path fixture we
 # reach every target so `not_fetched` must be absent entirely.
-expect_skipped = sum(1 for i in ext if outcome(i) in ("skipped", "in_progress"))
+expect_skipped = sum(1 for i in ext if i == 8 or outcome(i) in ("skipped", "in_progress"))
 assert av.get("skipped") == expect_skipped, (av, expect_skipped)
 assert "not_fetched" not in av, av
 
@@ -502,6 +512,10 @@ assert d["any_threat"] > 0 and d["threat_rate_pct"] > 0, d
 
 # Multi-page jobs / artifacts listings must not be reported as absent.
 records = {r["run_id"]: r for r in s["records"]}
+assert records[8]["verdict"] == "skipped", records[8]
+assert records[17]["verdict"] == "malformed", records[17]
+assert records[14]["detector"] == "inline", records[14]
+assert records[22]["detector"] == "bundled_js", records[22]
 assert 11 in records, "detection job on page 2 of the jobs listing was missed"
 assert records[11]["verdict"] == "present", records[11]
 assert records[19]["verdict"] == "present", (
@@ -512,12 +526,10 @@ assert records[19]["verdict"] == "present", (
 # Notable runs are ordered most-severe-first so a truncated table stays useful.
 assert s["notable_runs"][0]["threats"], s["notable_runs"][0]
 
-assert s["reported_reasons"].get("agent_failure") == 1, s["reported_reasons"]
+assert s["reported_reasons"].get("agent_failure") == 2, s["reported_reasons"]
 assert s["reported_reasons"].get("parse_error") == 1, s["reported_reasons"]
-# The built-in wf1 comment for run 5 must not inflate the external-scope
-# reported_reasons; the fixture posts two agent_failure comments but only one
-# is for an external run.
-assert sum(s["reported_reasons"].values()) == 3, s["reported_reasons"]
+# Reasons for every implementation are included.
+assert sum(s["reported_reasons"].values()) == 4, s["reported_reasons"]
 
 by_run = {r["run_id"]: r for r in s["notable_runs"]}
 assert by_run[2]["reported_reason"] == "agent_failure", by_run.get(2)
@@ -531,54 +543,16 @@ assert s["collection"]["rate_limit_sleeps"] >= 1, s["collection"]
 print("aggregation assertions OK")
 PY
 
-# --- post-cutover default: residual runs flip from `unknown` to `external` ---
-# Same fixture, same day, but with a GHAW_EXTERNAL_DEFAULT_DATE that predates
-# TARGET_DATE — so the collector applies the external-is-default rule for
-# residual `.lock.yml` runs.
-out_post="${work}/out-postcutover"
-GH_TOKEN=stub-token \
-  GITHUB_API_URL="http://127.0.0.1:${port}" \
-  TARGET_REPO="github/gh-aw" \
-  TARGET_DATE="2026-08-17" \
-  GHAW_EXTERNAL_DEFAULT_DATE="2026-08-15" \
-  OUTPUT_DIR="$out_post" \
-  REQUEST_PAUSE_SECONDS=0 \
-  DEADLINE_MINUTES=10 \
-  MAX_REQUESTS=20000 \
-  MAX_RESULT_FETCHES=20000 \
-  bash "$script" >"${work}/stderr-postcutover.log" 2>&1 || {
-  cat "${work}/stderr-postcutover.log" >&2
-  fail "collector exited non-zero for post-cutover run"
-}
-python3 - "${out_post}/stats.json" "$stats" <<'PY'
-import json
-import sys
-
-post = json.load(open(sys.argv[1]))
-pre = json.load(open(sys.argv[2]))
-residual = 10  # matches RESIDUAL_RUN_IDS
-
-# The only classification difference between the two runs must be the 10
-# residual `.lock.yml` runs moving from indeterminate to external.
-assert (
-    post["totals"]["external_detector_runs"]
-    == pre["totals"]["external_detector_runs"] + residual
-), (post["totals"], pre["totals"])
-assert post["totals"]["indeterminate_detector_runs"] == 0, post["totals"]
-assert post["totals"]["builtin_detector_runs"] == pre["totals"]["builtin_detector_runs"], (
-    post["totals"], pre["totals"]
-)
-# Failed setup steps on the residual runs must now count in the external
-# error rate (they weren't in `$ext` before).
-assert post["job_outcomes"].get("failure", 0) >= pre["job_outcomes"].get("failure", 0) + residual, (
-    post["job_outcomes"], pre["job_outcomes"]
-)
-# And the missing verdicts must show up as `absent` in verdict availability.
-assert post["verdict_availability"].get("absent", 0) >= pre["verdict_availability"].get("absent", 0) + residual, (
-    post["verdict_availability"], pre["verdict_availability"]
-)
-print("post-cutover assertions OK")
-PY
+# No date-based default remains: unknown revisions stay unknown on every day.
+python3 - "$stats" <<'PYTEST'
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s["schema_version"] == 2
+assert set(s["comparison"]["populations"]) == {"bundled_js", "legacy_binary", "inline", "unknown"}
+assert all(not g["comparable"] for g in s["comparison"]["populations"].values())  # unknown active runs
+assert any(r["detector"] == "bundled_js" for r in s["records"])
+assert any(r["detector"] == "inline" for r in s["records"])
+PYTEST
 
 # --- summary is bounded and renders the headline numbers --------------------
 summary_bytes="$(wc -c <"${out}/summary.md")"
