@@ -159,7 +159,7 @@ The `latest` (non-prerelease) GitHub release and "Latest" badge **only move on e
 ## Retained Workflow Compilation
 
 Daily stats and stats triage are the retained agentic sources and locks. They are compiled
-with gh-aw `v1.4.8`, which uses bundled JavaScript detection. Recompile each `.md`
+with gh-aw `v1.4.12`, which uses bundled JavaScript detection. Recompile each `.md`
 source when changing it or upgrading the gh-aw runtime; do not update setup-action
 references independently of the generated job. See
 [`skills/update-workflow-versions/SKILL.md`](skills/update-workflow-versions/SKILL.md).

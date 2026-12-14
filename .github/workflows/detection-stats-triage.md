@@ -85,3 +85,7 @@ from different target repositories are managed separately. A new regression
 is assigned before any old report is closed. Missing/invalid current data
 fails triage before changing that repository's issues. Expired or invalid
 baseline artifacts are reported and excluded. Repeated runs are idempotent.
+
+Compare only reports with the same classification version. Version 2 corrects
+inline verdict parsing and reusable-workflow artifact attribution; earlier v2
+schema artifacts without this version are not compatible baselines.

@@ -7,6 +7,7 @@ import io
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 import zipfile
 from pathlib import Path
@@ -14,7 +15,8 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from detection_stats import classify, enrich
+from detection_stats import classify, enrich, recipe_metadata
+from detection_verdicts import inline_verdict, read_archive, select_artifact, PREFIX, MAX_MEMBER_BYTES
 
 spec = importlib.util.spec_from_file_location("triage", SCRIPTS / "triage-detection-stats.py")
 triage = importlib.util.module_from_spec(spec)
@@ -114,6 +116,17 @@ class ArtifactGitHub(triage.GitHub):
 
 
 class StatsTests(unittest.TestCase):
+    def test_classification_versions_cannot_share_baselines(self):
+        baseline = loaded(issue(1, "2026-12-01"))
+        current = loaded(issue(2, "2026-12-02", failures=20))
+        current["data"]["classification_version"] = 2
+        self.assertEqual(triage.regressions(current, [baseline])[0], [])
+        baseline["data"]["classification_version"] = 2
+        self.assertEqual(len(triage.regressions(current, [baseline])[0]), 1)
+        ARTIFACTS[2]["comparison"]["classification_version"] = True
+        with self.assertRaises(triage.ArtifactUnavailable):
+            triage.comparison(ARTIFACTS[2], "github/gh-aw", "2026-12-02")
+
     def test_expired_baseline_evidence_is_distinct_from_api_outage(self):
         api = triage.GitHub(REPORT_REPO)
         with patch.object(triage.subprocess, "run", side_effect=subprocess.CalledProcessError(
@@ -278,6 +291,96 @@ class StatsTests(unittest.TestCase):
         with self.assertRaises(triage.ArtifactUnavailable):
             triage.triage(api, apply=True)
         self.assertEqual(api.items[3]["state"], "open")
+
+
+class VerdictTests(unittest.TestCase):
+    clean = {"prompt_injection": False, "secret_leak": False, "malicious_patch": False}
+
+    def test_supported_inline_envelopes_and_precedence(self):
+        verdict = json.dumps(dict(self.clean, reasons=["private reason {with braces}"]))
+        text = PREFIX + verdict
+        cases = [text, "**" + text + "**", text + "\n" + text,
+                 json.dumps({"type": "result", "result": "analysis\n" + text}),
+                 json.dumps({"type": "response.output_text.done", "text": verdict}),
+                 json.dumps({"type": "response.content_part.done", "part": {"text": text}}),
+                 json.dumps({"type": "item.completed", "item": {"text": verdict}})]
+        for kind in ("turn_end", "message_end", "message_update", "agent_end"):
+            message = {"role": "assistant", "content": [{"text": text}]}
+            cases.append(json.dumps({"type": kind, **({"messages": [message]} if kind == "agent_end" else {"message": message})}))
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(inline_verdict(case), self.clean)
+        # Claude's final result wins over raw prompt/example echoes.
+        echo = PREFIX + json.dumps(dict(self.clean, secret_leak=True))
+        self.assertEqual(inline_verdict(echo + "\n" + cases[3]), self.clean)
+        chunks = [json.dumps({"type": "message", "role": "assistant", "content": chunk})
+                  for chunk in ("THREAT_DETECTION_", "RESULT:" + verdict)]
+        self.assertEqual(inline_verdict("\n".join(chunks)), self.clean)
+        # Literal newlines inside an unescaped reason are accepted upstream.
+        self.assertEqual(inline_verdict(text.replace("private reason", "private\nreason")), self.clean)
+
+    def test_invalid_markers_echoes_types_and_conflicts_fail_closed(self):
+        text = PREFIX + json.dumps(self.clean)
+        bad = [text.replace("RESULT:", "RESULT "), "`" + text + "`", "HTTP 410 deployment retired",
+               PREFIX + "null", PREFIX + '{"prompt_injection":false}',
+               PREFIX + json.dumps(dict(self.clean, secret_leak="false")),
+               text + "\n" + PREFIX + json.dumps(dict(self.clean, secret_leak=True)),
+               json.dumps({"type": "tool_result", "content": text}),
+               json.dumps({"type": "message", "role": "user", "content": text}),
+               json.dumps({"type": "message_end", "message": {"role": "tool", "content": text}})]
+        for case in bad:
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                inline_verdict(case)
+
+    def test_archive_formats_limits_and_private_text(self):
+        def read(entries, kind="inline"):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "detection.zip"
+                with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    for name, content in entries:
+                        archive.writestr(name, content)
+                return read_archive(path, kind)
+        text = PREFIX + json.dumps(dict(self.clean, reasons=["MUST_NOT_PUBLISH"]))
+        result = read([("detection.log", text)])
+        self.assertEqual(result, dict(result="present", **self.clean))
+        self.assertNotIn("MUST_NOT_PUBLISH", json.dumps(result))
+        self.assertEqual(read([("detection.log", text)], "bundled_js")["result"], "missing_result")
+        self.assertEqual(read([("other.log", "nothing")])["result"], "missing_result")
+        self.assertEqual(read([("detection.log", "HTTP 410")])["result"], "malformed")
+        self.assertEqual(read([("detection_result.json", "broken"), ("detection.log", text)])["result"], "malformed")
+        self.assertEqual(read([("a/detection.log", text), ("b/detection.log", text)])["result"], "ambiguous_artifact")
+        self.assertEqual(read([("../detection.log", text)])["result"], "unreadable")
+        self.assertEqual(read([("detection.log", "x" * (MAX_MEMBER_BYTES + 1))])["result"], "unreadable")
+        with tempfile.NamedTemporaryFile() as bad_zip:
+            bad_zip.write(b"not a ZIP"); bad_zip.flush()
+            self.assertEqual(read_archive(bad_zip.name, "inline")["result"], "unreadable")
+
+    def test_recipe_layout_is_job_scoped_and_requires_prefix_producer(self):
+        def metadata(source):
+            return recipe_metadata({"encoding": "base64", "content": base64.b64encode(source.encode()).decode()})
+        source = "jobs:\n  detection:\n    run: setup_threat_detection.cjs\n          name: ${{ needs.agent.outputs.artifact_prefix }}detection\n"
+        self.assertEqual(metadata(source)["artifact_layout"], "unknown")
+        self.assertEqual(metadata(source + "  activation:\n    run: compute_artifact_prefix.sh\n")["artifact_layout"], "call")
+        self.assertEqual(metadata(source.replace("${{ needs.agent.outputs.artifact_prefix }}", ""))["artifact_layout"], "plain")
+
+    def test_artifact_identity_duplicates_stale_attempts_and_namespaces(self):
+        record = {"id": 10, "head_sha": "a" * 40, "detection": {"artifact_layout": "call", "activation_job_id": 20,
+                  "started_at": "2026-12-13T01:00:00Z", "completed_at": "2026-12-13T01:05:00Z"}}
+        artifact = {"id": 30, "name": "call-20-detection", "created_at": "2026-12-13T01:04:00Z",
+                    "workflow_run": {"id": 10, "head_sha": "a" * 40}}
+        self.assertEqual(select_artifact(record, [artifact]), artifact)
+        self.assertEqual(select_artifact(record, [dict(artifact, name="unrelated-detection")])["result"], "absent")
+        self.assertEqual(select_artifact(record, [artifact, dict(artifact, id=31)])["result"], "ambiguous_artifact")
+        self.assertEqual(select_artifact(record, [dict(artifact, created_at="2026-12-12T01:04:00Z")])["result"], "absent")
+        for field, value in (("workflow_run", {"id": 11, "head_sha": "a" * 40}),
+                             ("workflow_run", {"id": 10, "head_sha": "b" * 40}),
+                             ("created_at", "2026-12-14T01:04:00Z"), ("created_at", None)):
+            self.assertEqual(select_artifact(record, [dict(artifact, **{field: value})])["result"], "identity_unknown")
+        record["detection"]["activation_job_id"] = None
+        self.assertEqual(select_artifact(record, [artifact])["result"], "identity_unknown")
+        record["detection"]["artifact_layout"] = "plain"
+        artifact["name"] = "detection"
+        self.assertEqual(select_artifact(record, [artifact]), artifact)
 
 
 if __name__ == "__main__":

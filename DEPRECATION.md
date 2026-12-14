@@ -56,7 +56,7 @@ their definitions and corresponding agentic sources/locks have now been removed.
 Historical definitions remain available in Git history. Removing workflow files
 does not delete existing release assets.
 
-Daily stats and daily stats triage are compiled with gh-aw `v1.4.8`, using
+Daily stats and daily stats triage are compiled with gh-aw `v1.4.12`, using
 bundled JS detection. The v2 collector separates bundled JS, legacy binary,
 inline and unknown populations. Triage assigns significant regressions to
 @davidslater and closes superseded reports unless assigned to them. See the

@@ -117,6 +117,11 @@ recipe at each run's revision; unknown is an explicit bucket, never a legacy
 binary default. Intentional no-output skips are not missing-verdict failures.
 Threat findings are separate from tooling failures, and no verdict coverage is
 not evidence of safety. Partial collections cannot support rate comparisons.
+The collector reads structured results or supported inline log verdicts according
+to the recipe. Reusable-workflow artifact names must match the latest activation
+job. Unreadable or ambiguous evidence is a collection problem, not proof that the
+detector failed. `agent_failure` names the detection engine; do not describe it as
+a failure of the main Agent job. Keep these distinctions in the copied summary.
 
 Do not read or update the old cache-memory history: it describes an incompatible
 external-only population. `detection-stats-triage` handles comparisons, assignment,
