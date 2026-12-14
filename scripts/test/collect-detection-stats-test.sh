@@ -223,6 +223,10 @@ class Handler(BaseHTTPRequestHandler):
                 source = "jobs:\n  detection:\n    run: node detect_threats.cjs\n"
             else:
                 source = "jobs:\n  detection:\n    run: bash install_threat_detect_binary.sh\n"
+            if "wf3." in filename:
+                source += "          name: ${{ needs.activation.outputs.artifact_prefix }}detection\n  activation:\n    run: compute_artifact_prefix.sh\n"
+            else:
+                source += "          name: detection\n"
             return self._send(200, {"encoding": "base64", "content": base64.b64encode(source.encode()).decode()})
 
         if re.fullmatch(r"/repos/[^/]+/[^/]+/actions/runs", path):
@@ -259,6 +263,8 @@ class Handler(BaseHTTPRequestHandler):
             ]
             if job:
                 jobs.append(job)
+            if run_id % 4 == 3:
+                jobs.append({"id": 600000 + run_id, "name": "activation"})
             page = int(query.get("page", ["1"])[0])
             per_page = int(query.get("per_page", ["100"])[0])
             start = (page - 1) * per_page
@@ -282,8 +288,10 @@ class Handler(BaseHTTPRequestHandler):
                 artifacts.append(
                     {
                         "id": 700000 + run_id,
-                        "name": "detection",
+                        "name": f"call-{600000 + run_id}-detection" if run_id % 4 == 3 else "detection",
                         "expired": art == "expired",
+                        "created_at": "2026-08-17T01:04:00Z",
+                        "workflow_run": {"id": run_id, "head_sha": make_run(run_id)["head_sha"]},
                     }
                 )
             page = int(query.get("page", ["1"])[0])
@@ -320,7 +328,11 @@ class Handler(BaseHTTPRequestHandler):
             verdict = detection_artifact(int(m.group(1)) - 700000)
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w") as zf:
-                zf.writestr("detection_result.json", json.dumps(verdict))
+                run_id = int(m.group(1)) - 700000
+                if run_id % 4 == 1:
+                    zf.writestr("detection.log", "THREAT_DETECTION_RESULT:" + json.dumps(verdict))
+                else:
+                    zf.writestr("detection_result.json", json.dumps(verdict))
             return self._send(200, buf.getvalue(), raw=True)
 
         if path == "/search/issues":

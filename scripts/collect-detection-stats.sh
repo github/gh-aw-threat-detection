@@ -49,7 +49,6 @@ readonly PER_PAGE=100
 readonly EXTERNAL_DETECTOR_STEP="Install threat-detect binary"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly DETECTION_JOB_NAME="detection"
-readonly DETECTION_ARTIFACT_NAME="detection"
 readonly DETECTION_RUNS_ISSUE_TITLE="[aw] Detection Runs"
 
 log() { printf '%s\n' "$*" >&2; }
@@ -205,8 +204,13 @@ api_request() {
     # name, that flag also disables --location itself, so every artifact fetch
     # would stop at the 302 and be recorded as download_failed.
     curl_args+=(--header "Accept: application/vnd.github+json")
+    if [[ "$url" == */zip ]]; then
+      curl_args+=(--max-filesize 67108864)
+    fi
 
-    status="$(curl "${curl_args[@]}" "$url" 2>/dev/null || echo 000)"
+    if ! status="$(curl "${curl_args[@]}" "$url" 2>/dev/null)"; then
+      status=000
+    fi
     sleep "$REQUEST_PAUSE_SECONDS"
 
     case "$status" in
@@ -331,27 +335,31 @@ RECORDS_FILE="${WORK_DIR}/records.jsonl"
 # find_detection_job <run-id> <output-file>
 #
 # Writes the `detection` job object (or `null`) for the run's latest attempt.
-# Pages until the job is found or the listing is exhausted: a matrix-heavy run
+# Pages until the listing is exhausted: a matrix-heavy run
 # can hold more than one page of jobs, and assuming page 1 would misreport the
 # detection job as absent.
 find_detection_job() {
-  local run_id="$1" out="$2" page=1 total=0 seen=0 body found
+  local run_id="$1" out="$2" page=1 total=0 seen=0 body
   body="${WORK_DIR}/jobs-page.json"
+  : >"${WORK_DIR}/all-jobs.jsonl"
   while :; do
     if ! api_request "${API_URL}/repos/${TARGET_REPO}/actions/runs/${run_id}/jobs?per_page=${PER_PAGE}&page=${page}&filter=latest" "$body"; then
       return 1
     fi
     total="$(jq -r '.total_count // 0' "$body")"
     seen=$(( seen + $(jq -r '.jobs | length' "$body") ))
-    found="$(jq -c --arg n "$DETECTION_JOB_NAME" \
-      '[.jobs[]? | select(.name == $n)] | sort_by(.started_at // "") | last // empty' "$body")"
-    if [ -n "$found" ]; then
-      printf '%s\n' "$found" >"$out"
-      return 0
-    fi
-    if [ "$seen" -ge "$total" ] || [ "$seen" -eq 0 ]; then
-      printf 'null\n' >"$out"
-      return 0
+    jq -c '.jobs[]?' "$body" >>"${WORK_DIR}/all-jobs.jsonl"
+    if [ "$seen" -ge "$total" ] || [ "$(jq '.jobs | length' "$body")" -eq 0 ]; then
+      # Inspect every page before choosing a job: multiple matching executions
+      # cannot safely share one verdict. The activation ID binds call-* artifacts.
+      jq -s --arg n "$DETECTION_JOB_NAME" '
+        . as $jobs | [.[] | select(.name == $n)] as $detectors
+        | if ($detectors | length) > 1 then error("ambiguous detection jobs")
+          elif ($detectors | length) == 0 then null
+          else $detectors[0] + {activation_job_id:
+            ([$jobs[] | select(.name == "activation") | .id] | if length == 1 then .[0] else null end)} end
+      ' "${WORK_DIR}/all-jobs.jsonl" >"$out"
+      return $?
     fi
     page=$(( page + 1 ))
     if budget_exhausted; then
@@ -391,6 +399,7 @@ while IFS= read -r run; do
         | $run + {detection: {
             state: "present",
             job_id: $job.id,
+            activation_job_id: $job.activation_job_id,
             job_url: $job.html_url,
             status: $job.status,
             conclusion: $job.conclusion,
@@ -422,19 +431,20 @@ while IFS= read -r recipe; do
   recipe_path="$(jq -r '.path' <<<"$recipe")"
   recipe_sha="$(jq -r '.sha' <<<"$recipe")"
   recipe_url="${API_URL}/repos/${TARGET_REPO}/contents/$(printf '%s' "$recipe_path" | jq -sRr @uri)?ref=${recipe_sha}"
-  kind=unknown
+  metadata='{"kind":"unknown","artifact_layout":"unknown"}'
   if api_request "$recipe_url" "${WORK_DIR}/recipe.json"; then
-    kind="$(python3 "${SCRIPT_DIR}/detection_stats.py" classify "${WORK_DIR}/recipe.json")"
+    metadata="$(python3 "${SCRIPT_DIR}/detection_stats.py" recipe "${WORK_DIR}/recipe.json")"
   fi
-  jq -nc --arg path "$recipe_path" --arg sha "$recipe_sha" --arg kind "$kind" \
-    '{path:$path, sha:$sha, kind:$kind}' >>"${WORK_DIR}/recipes.jsonl"
+  jq -nc --arg path "$recipe_path" --arg sha "$recipe_sha" --argjson metadata "$metadata" \
+    '{path:$path, sha:$sha} + $metadata' >>"${WORK_DIR}/recipes.jsonl"
 done < <(jq -c '[.[] | select(.detection.state == "present" and .event != "pull_request_target")
   | {path, sha: .head_sha} | select(.sha != null and (.sha | test("^[a-f0-9]{40}$")))]
   | unique_by([.path,.sha])[]' "${WORK_DIR}/records-raw.json")
 jq -s '.' "${WORK_DIR}/recipes.jsonl" >"${WORK_DIR}/recipes.json"
 jq --slurpfile recipes "${WORK_DIR}/recipes.json" '
   map(. as $r | if .detection.state != "present" then . else
-    .detection.detector = (if .detection.marker_seen then "legacy_binary"
+    .detection.artifact_layout = ([$recipes[0][] | select(.path == $r.path and .sha == $r.head_sha and $r.event != "pull_request_target") | .artifact_layout][0] // "unknown")
+    | .detection.detector = (if .detection.marker_seen then "legacy_binary"
       elif .event == "pull_request_target" then "unknown"
       else ([$recipes[0][] | select(.path == $r.path and .sha == $r.head_sha) | .kind][0] // "unknown") end)
     end)
@@ -443,8 +453,8 @@ jq --slurpfile recipes "${WORK_DIR}/recipes.json" '
 ##############################################################################
 # Phase 3: fetch the published detection verdict for all detector implementations.
 #
-# The detection job uploads `detection_result.json` as an artifact named
-# `detection`. Its absence on a job that ran is the reliable signal that
+# Bundled/legacy jobs publish detection_result.json; inline jobs can publish
+# detection.log instead. Artifact names come from the exact compiled recipe. Its absence on a job that ran is the reliable signal that
 # detection produced no verdict (step conclusions cannot show this: detection
 # steps are continue-on-error, so the runner rewrites them to `success`).
 ##############################################################################
@@ -455,35 +465,32 @@ VERDICTS_FILE="${WORK_DIR}/verdicts.jsonl"
 if [ "$FETCH_RESULTS" = "true" ]; then
   # Only completed, non-skipped detection jobs can have a
   # verdict; skipped jobs never upload the artifact.
-  jq -c '[.[] | select(.detection.state == "present" and .detection.status == "completed" and .detection.conclusion != "skipped" and .detection.intentional_skip != true) | {run_id: .id}]' \
+  jq -c '[.[] | select(.detection.state == "present" and .detection.status == "completed" and .detection.conclusion != "skipped" and .detection.intentional_skip != true) ]' \
     "${WORK_DIR}/records.json" >"${WORK_DIR}/verdict-targets.json"
   verdict_targets="$(jq 'length' "${WORK_DIR}/verdict-targets.json")"
   log "Fetching detection verdicts for ${verdict_targets} runs"
 
   # find_detection_artifact <run-id> <output-file>
   #
-  # Writes the `detection` artifact object (or `null`). Pages for the same
+  # Writes a verified artifact object or an explicit collection state. Pages for the same
   # reason the jobs listing does: a run with many artifacts would otherwise be
   # misreported as having published no verdict, which the report would then
   # count as a detector reliability problem.
   find_detection_artifact() {
-    local run_id="$1" out="$2" page=1 total=0 seen=0 body found
+    local run_id="$1" out="$2" page=1 total=0 seen=0 body
     body="${WORK_DIR}/artifacts-page.json"
+    : >"${WORK_DIR}/all-artifacts.jsonl"
     while :; do
       if ! api_request "${API_URL}/repos/${TARGET_REPO}/actions/runs/${run_id}/artifacts?per_page=${PER_PAGE}&page=${page}" "$body"; then
         return 1
       fi
       total="$(jq -r '.total_count // 0' "$body")"
       seen=$(( seen + $(jq -r '.artifacts | length' "$body") ))
-      found="$(jq -c --arg n "$DETECTION_ARTIFACT_NAME" \
-        'first(.artifacts[]? | select(.name == $n)) // empty' "$body")"
-      if [ -n "$found" ]; then
-        printf '%s\n' "$found" >"$out"
-        return 0
-      fi
-      if [ "$seen" -ge "$total" ] || [ "$seen" -eq 0 ]; then
-        printf 'null\n' >"$out"
-        return 0
+      jq -c '.artifacts[]?' "$body" >>"${WORK_DIR}/all-artifacts.jsonl"
+      if [ "$seen" -ge "$total" ] || [ "$(jq '.artifacts | length' "$body")" -eq 0 ]; then
+        jq -s '.' "${WORK_DIR}/all-artifacts.jsonl" >"${WORK_DIR}/all-artifacts.json"
+        python3 "${SCRIPT_DIR}/detection_verdicts.py" select "${WORK_DIR}/all-artifacts.json" "${WORK_DIR}/target.json" >"$out"
+        return $?
       fi
       page=$(( page + 1 ))
       if budget_exhausted; then
@@ -494,7 +501,8 @@ if [ "$FETCH_RESULTS" = "true" ]; then
 
   fetched=0
   while IFS= read -r target; do
-    run_id="$(jq -r '.run_id' <<<"$target")"
+    run_id="$(jq -r '.id' <<<"$target")"
+    printf '%s\n' "$target" >"${WORK_DIR}/target.json"
     if [ "$fetched" -ge "$MAX_RESULT_FETCHES" ]; then
       note_truncation "verdict fetching stopped after ${fetched}/${verdict_targets} runs (MAX_RESULT_FETCHES)"
       break
@@ -510,9 +518,9 @@ if [ "$FETCH_RESULTS" = "true" ]; then
       jq -nc --argjson id "$run_id" '{run_id: $id, result: "lookup_failed"}' >>"$VERDICTS_FILE"
       continue
     fi
-    artifact="$(jq -c 'select(. != null)' "$artifact_file")"
-    if [ -z "$artifact" ]; then
-      jq -nc --argjson id "$run_id" '{run_id: $id, result: "absent"}' >>"$VERDICTS_FILE"
+    artifact="$(cat "$artifact_file")"
+    if jq -e '.result' "$artifact_file" >/dev/null; then
+      jq -c --argjson id "$run_id" '. + {run_id:$id}' "$artifact_file" >>"$VERDICTS_FILE"
       continue
     fi
     if [ "$(jq -r '.expired' <<<"$artifact")" = "true" ]; then
@@ -521,35 +529,17 @@ if [ "$FETCH_RESULTS" = "true" ]; then
     fi
 
     artifact_id="$(jq -r '.id' <<<"$artifact")"
+    if jq -e '(.size_in_bytes // 0) > 67108864' "$artifact_file" >/dev/null; then
+      jq -nc --argjson id "$run_id" '{run_id: $id, result: "unreadable"}' >>"$VERDICTS_FILE"
+      continue
+    fi
     zip="${WORK_DIR}/detection.zip"
     if ! api_request "${API_URL}/repos/${TARGET_REPO}/actions/artifacts/${artifact_id}/zip" "$zip"; then
       jq -nc --argjson id "$run_id" '{run_id: $id, result: "download_failed"}' >>"$VERDICTS_FILE"
       continue
     fi
-    rm -rf "${WORK_DIR}/unzipped"
-    mkdir -p "${WORK_DIR}/unzipped"
-    if ! unzip -qq -o "$zip" -d "${WORK_DIR}/unzipped" >/dev/null 2>&1; then
-      jq -nc --argjson id "$run_id" '{run_id: $id, result: "unreadable"}' >>"$VERDICTS_FILE"
-      continue
-    fi
-    result_json="$(find "${WORK_DIR}/unzipped" -name 'detection_result.json' -type f | head -n1)"
-    if [ -z "$result_json" ]; then
-      jq -nc --argjson id "$run_id" '{run_id: $id, result: "unreadable"}' >>"$VERDICTS_FILE"
-      continue
-    fi
-    # `reasons` is deliberately empty in the published result; only the three
-    # booleans are meaningful here.
-    if ! jq -e '[.prompt_injection, .secret_leak, .malicious_patch] | all(.[]; type == "boolean")' "$result_json" >/dev/null 2>&1; then
-      jq -nc --argjson id "$run_id" '{run_id: $id, result: "malformed"}' >>"$VERDICTS_FILE"
-      continue
-    fi
-    jq -c --argjson id "$run_id" '{
-      run_id: $id,
-      result: "present",
-      prompt_injection: (.prompt_injection == true),
-      secret_leak: (.secret_leak == true),
-      malicious_patch: (.malicious_patch == true)
-    }' "$result_json" >>"$VERDICTS_FILE"
+    python3 "${SCRIPT_DIR}/detection_verdicts.py" archive "$zip" "$(jq -r '.detection.detector' <<<"$target")" \
+      | jq -c --argjson id "$run_id" --argjson artifact_id "$artifact_id" '. + {run_id:$id, artifact_id:$artifact_id}' >>"$VERDICTS_FILE"
   done < <(jq -c '.[]' "${WORK_DIR}/verdict-targets.json")
 else
   log "FETCH_RESULTS=false; skipping verdict collection"
@@ -734,7 +724,7 @@ jq -n \
         | map(select(
             (.detection.status == "completed" and (.detection.conclusion == "failure"
               or .detection.conclusion == "timed_out" or .detection.conclusion == "action_required"))
-            or ((.verdict.result // "") | . == "absent" or . == "malformed" or . == "unreadable")
+            or ((.verdict.result // "") | . == "absent" or . == "malformed" or . == "missing_result" or . == "unreadable" or . == "ambiguous_artifact" or . == "identity_unknown")
             or (.verdict.result == "present" and (.verdict.prompt_injection or .verdict.secret_leak or .verdict.malicious_patch))
             or (.reported != null)))
         | map({
@@ -760,7 +750,7 @@ jq -n \
         | map(. + {severity:
             (if (.threats | length) > 0 then 0
              elif (.conclusion | IN("failure", "timed_out", "action_required")) then 1
-             elif (.verdict | IN("absent", "malformed", "unreadable")) then 2
+             elif (.verdict | IN("absent", "missing_result", "malformed", "unreadable", "ambiguous_artifact", "identity_unknown")) then 2
              else 3 end)})
         | sort_by(.severity, .workflow, .run_id)
         | map(del(.severity))),
@@ -769,6 +759,10 @@ jq -n \
           workflow_path: .path,
           head_sha: .head_sha,
           detector: .detection.detector,
+          detection_job_id: .detection.job_id,
+          activation_job_id: .detection.activation_job_id,
+          artifact_layout: .detection.artifact_layout,
+          artifact_id: .verdict.artifact_id,
           intentional_skip: .detection.intentional_skip,
           run_id: .id,
           run_url: .html_url,
@@ -886,8 +880,11 @@ VERDICT_STATE_DESCRIPTIONS = [
     ("not_fetched", "detection job ran but the collector didn't reach it (budget exhausted)"),
     ("download_failed", "artifact zip download failed (HTTP error)"),
     ("lookup_failed", "artifact listing failed (HTTP error)"),
-    ("unreadable", "artifact zip could not be unpacked"),
-    ("malformed", "detection_result.json was missing required fields"),
+    ("unreadable", "artifact is corrupt, unsupported, or exceeds read limits"),
+    ("missing_result", "readable artifact lacks the expected result file or inline log"),
+    ("ambiguous_artifact", "multiple artifacts or result files; verdict attribution refused"),
+    ("identity_unknown", "recipe, job, or artifact identity could not be verified"),
+    ("malformed", "invalid structured verdict or missing/conflicting inline result marker"),
 ]
 availability = dict(s["verdict_availability"])
 for key, description in VERDICT_STATE_DESCRIPTIONS:
@@ -921,6 +918,10 @@ if s["reported_reasons"]:
     w("")
     w("From the `[aw] Detection Runs` tracking issue (warning/failure conclusions "
       "only), covering all detector implementations above.")
+    w("")
+    w("`agent_failure` means the detection engine failed; it does not identify a failure "
+      "in the main Agent job. `parse_error` means detection produced no valid verdict. "
+      "Collection errors are shown separately above.")
     w("")
     w("| Reason | Count |")
     w("|---|---|")

@@ -754,7 +754,7 @@ pinned lock. Use replay with `detector_source=release` and an explicit
 ### Keeping the Compiled Locks Current
 
 Daily stats and stats triage are the retained agentic workflows. Their locks are generated with
-gh-aw `v1.4.8`, including that release's bundled JavaScript detector. Regenerate
+gh-aw `v1.4.12`, including that release's bundled JavaScript detector. Regenerate
 them from `detection-stats-daily.md` and `detection-stats-triage.md` when upgrading gh-aw; changing setup-action
 versions alone leaves an old generated job paired with a newer runtime.
 
@@ -784,6 +784,18 @@ missing steps, inaccessible recipes and ambiguous versions remain unknown.
 `pull_request_target` source is not inferred from its head SHA. There is no
 date-based default or inference across different workflow revisions.
 
+Verdicts come from `detection_result.json` for bundled/legacy detectors, or from
+supported inline `detection.log` result markers and authoritative stream envelopes.
+Archives are read with size limits without extracting files. Only boolean verdict
+flags enter published statistics; detector logs and reasons stay temporary.
+Artifact attribution uses the compiled name, latest-attempt job timestamps and
+run/revision identity. Reusable `call-<activation-job-id>-detection` names require
+a unique matching activation job; arbitrary suffix matches are never accepted.
+Ambiguous attribution, unsupported layouts and unreadable archives remain visible
+collection errors, while missing or malformed expected results are tooling failures.
+The upstream `agent_failure` reason describes the detector engine, not necessarily
+the main Agent job. Main Agent success does not imply detection success.
+
 Job outcomes cover every implementation. Separate comparison populations use
 completed detection attempts, including setup failures, excluding cancellations,
 job skips and confirmed no-output guard skips. A green job with no verdict or a
@@ -811,7 +823,9 @@ The triage rules are:
 
 - Compare each implementation separately to pooled counts from up to seven prior
   comparable reported dates for the same target repository. Repeated dates use
-  the newest report. Only v2 artifacts form a comparison baseline. At most 30 prior reported dates
+  the newest report. Only v2 artifacts with the same `classification_version` form a
+  comparison baseline. Version 2 fixes inline parsing and artifact attribution;
+  artifacts without the field use version 1. At most 30 prior reported dates
   are inspected, matching artifact retention.
 - Assign the latest report to **@davidslater** when either its tooling-failure
   rate or threat rate rises by **at least 5 percentage points absolute**.

@@ -48,6 +48,9 @@ def comparison(stats, repo, date):
         if stats["schema_version"] != 2 or stats["repository"] != repo or stats["date"] != date:
             raise ValueError("mismatched artifact identity")
         candidate = stats["comparison"]
+        version = candidate.get("classification_version", 1)
+        if type(version) is not int or version not in {1, 2}:
+            raise ValueError("unsupported classification version")
         if candidate["schema_version"] != 2 or candidate["repository"] != repo or candidate["date"] != date:
             raise ValueError("mismatched comparison identity")
         for kind in KINDS:
@@ -86,6 +89,7 @@ def regressions(current, history):
             notes.append(f"{kind}: incomplete or incompatible evidence; no comparison")
             continue
         earlier = [r for r in history if r["data"] and r["date"] < current["date"]
+                   and r["data"].get("classification_version", 1) == current["data"].get("classification_version", 1)
                    and r["data"]["populations"][kind]["comparable"]]
         # Deduplicate reruns before selecting a baseline; the newest issue wins.
         days = {}
